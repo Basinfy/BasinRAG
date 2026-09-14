@@ -14,9 +14,9 @@ from .fusion import (
     LONGDOC_CANDIDATE_K_MULT,
     LONGDOC_UNION_BM25_DOCS,
     apply_hop_prior,
-    diversify_by_document,
     index_is_flat,
     multi_signal_drf,
+    rank_documents_first_chunk,
     ranked_ids,
     rescue_lexical_documents,
     resolve_hybrid_alpha,
@@ -119,9 +119,10 @@ class HybridSearch:
 
         fringe_src = list(seeds) + list(expanded)
         for nid in fringe_src:
-            for nbr in self.local_search._neighbors_of_type(nid, "virtual-edge"):
-                if _add(nbr):
-                    return expanded
+            for edge_type in ("virtual-edge", "contains", "import"):
+                for nbr in self.local_search._neighbors_of_type(nid, edge_type):
+                    if _add(nbr):
+                        return expanded
 
         return expanded
 
@@ -157,7 +158,18 @@ class HybridSearch:
         expand_graph: bool = False,
         expand_max_extra: int = 100,
         alpha: Optional[float] = None,
+        use_topo_channel: bool = False,
+        topo_channel_beta: float = 0.15,
+        document_pool: bool = False,
+        max_docs: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
+        """Fuse BM25 + dense (+ optional topo) and rank nodes.
+
+        Long-doc indexes aggregate to unique documents over the full RRF pool
+        before rescue and the ``top_k`` cut. Flat indexes stay ``order[:top_k]``.
+        ``document_pool=True`` returns that unique-document pool without rescue
+        (ceiling study); ``max_docs`` truncates it.
+        """
         if self._bm25 is None or self._bm25.n == 0:
             hits = self.local_search.dense_hits(query_embedding, top_k=top_k)
             if use_confidence_gate and (not hits or hits[0]["score"] < MIN_CONFIDENCE):
@@ -170,6 +182,9 @@ class HybridSearch:
             return hits
 
         long_doc = not index_is_flat(self.engine)
+        # Topo channel is a no-op on flat corpora (SciFact control).
+        if use_topo_channel and not long_doc:
+            use_topo_channel = False
         ck = self.resolve_candidate_k(top_k, candidate_k, long_doc=long_doc)
         bm25_hits = self._bm25.score(query, top_k=ck)
         if long_doc:
@@ -229,11 +244,30 @@ class HybridSearch:
                     self.engine, bm25_ids, LONGDOC_UNION_BM25_DOCS
                 )
             ))
+
+        topo_ids: Optional[List[str]] = None
+        beta = 0.0
+        if use_topo_channel:
+            from .topo_features import TopoFeatureEncoder, rank_topo_ids
+
+            dense_map = {item["id"]: max(0.0, float(item["score"])) for item in semantic}
+            topo_scores = TopoFeatureEncoder().encode(
+                self.engine,
+                all_candidate_ids,
+                seeds,
+                dense_map,
+                query_embedding=query_embedding,
+            )
+            topo_ids = rank_topo_ids(topo_scores)
+            beta = float(topo_channel_beta)
+
         scores = weighted_rrf(
             bm25_ids,
             fused_semantic_ids,
             alpha=resolve_hybrid_alpha(self.engine, alpha),
             bm25_allowlist=bm25_allowlist,
+            topo_ids=topo_ids,
+            beta=beta,
         )
         if use_hop_prior:
             scores = apply_hop_prior(scores, hops, enabled=True, missing=hop_missing)
@@ -250,10 +284,19 @@ class HybridSearch:
 
         order = ranked_ids(scores, len(scores))
         if long_doc:
-            order = diversify_by_document(self.engine, order, scores, top_k)
-            order = rescue_lexical_documents(
-                self.engine, order, bm25_ids, semantic_ids, top_k
+            # Unique-document ranking over the full RRF pool. Production then
+            # rescues BM25-only papers and cuts to top_k *docs*. Ceiling study
+            # (`document_pool=True`) skips rescue/cut so an oracle can reorder
+            # the candidate papers that actually exist before diversify.
+            doc_reps = rank_documents_first_chunk(
+                self.engine, order, scores, max_docs=max_docs if document_pool else None
             )
+            if document_pool:
+                order = doc_reps
+            else:
+                order = rescue_lexical_documents(
+                    self.engine, doc_reps, bm25_ids, semantic_ids, top_k
+                )
         else:
             order = order[:top_k]
 

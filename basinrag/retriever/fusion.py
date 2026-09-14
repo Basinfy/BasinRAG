@@ -12,6 +12,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 # Dense-led fusion: BM25 is a light lexical vote inside the dense pool.
 HYBRID_ALPHA = 0.15
+# Frozen production long-doc weight. Sweeping this on QASPER validation is not
+# a GO cycle; see docs/EVAL.md (protocol REJECT).
 LONGDOC_HYBRID_ALPHA = 0.40
 LONGDOC_CANDIDATE_K_MIN = 200
 LONGDOC_CANDIDATE_K_MULT = 10
@@ -44,20 +46,31 @@ def weighted_rrf(
     k: int = RRF_K,
     max_depth: int = 500,
     bm25_allowlist: Optional[Sequence[str]] = None,
+    topo_ids: Optional[Sequence[str]] = None,
+    beta: float = 0.0,
 ) -> Dict[str, float]:
-    """Reciprocal Rank Fusion between BM25 and semantic rankings.
+    """Reciprocal Rank Fusion between BM25, semantic, and optional topo rankings.
 
     When ``bm25_allowlist`` is set, BM25 votes only for those ids. Lexical-only
     outsiders cannot enter the fused ranking; they were the SciFact drop vs dense.
+    ``beta`` weights the optional topological channel (clamped so α+β < 1).
     """
     allowed = None if bm25_allowlist is None else set(bm25_allowlist)
+    beta = max(0.0, min(0.3, float(beta or 0.0)))
+    alpha = float(alpha)
+    if alpha + beta >= 1.0:
+        beta = max(0.0, 1.0 - alpha - 1e-6)
+    dense_w = max(0.0, 1.0 - alpha - beta)
     scores: Dict[str, float] = {}
     for rank, nid in enumerate(bm25_ids[:max_depth]):
         if allowed is not None and nid not in allowed:
             continue
         scores[nid] = scores.get(nid, 0.0) + alpha / (k + rank + 1)
     for rank, nid in enumerate(semantic_ids[:max_depth]):
-        scores[nid] = scores.get(nid, 0.0) + (1.0 - alpha) / (k + rank + 1)
+        scores[nid] = scores.get(nid, 0.0) + dense_w / (k + rank + 1)
+    if topo_ids and beta > 0:
+        for rank, nid in enumerate(list(topo_ids)[:max_depth]):
+            scores[nid] = scores.get(nid, 0.0) + beta / (k + rank + 1)
     return scores
 
 
@@ -194,6 +207,38 @@ def node_document_id(engine: Any, nid: str) -> str:
     return str(meta.get("doc_id") or data.get("source") or nid)
 
 
+def rank_documents_first_chunk(
+    engine: Any,
+    order: Sequence[str],
+    scores: Dict[str, float],
+    max_docs: Optional[int] = None,
+) -> List[str]:
+    """One representative node per document, ranked by max chunk score.
+
+    Walks the full node ``order`` (the RRF pool). Does not cut at ``top_k``
+    nodes: a paper whose best chunk sits at rank 80 still appears as its own
+    document. Flat 1:1 indexes return ``order`` unchanged aside from ``max_docs``.
+    """
+    if not order:
+        return []
+    by_doc: Dict[str, List[str]] = defaultdict(list)
+    for nid in order:
+        by_doc[node_document_id(engine, nid)].append(nid)
+    if len(by_doc) == len(order) and max_docs is None:
+        return list(order)
+    doc_score = {
+        doc: max(float(scores.get(nid, 0.0)) for nid in nids)
+        for doc, nids in by_doc.items()
+    }
+    docs_ranked = sorted(doc_score, key=lambda doc: (-doc_score[doc], str(doc)))
+    out: List[str] = []
+    for doc in docs_ranked:
+        out.append(by_doc[doc][0])
+        if max_docs is not None and len(out) >= int(max_docs):
+            break
+    return out
+
+
 def diversify_by_document(
     engine: Any,
     order: Sequence[str],
@@ -250,7 +295,10 @@ def rescue_lexical_documents(
     if top_k <= 0 or m <= 0:
         return list(order[:top_k])
     dense = set(dense_ids)
-    seen_docs = {node_document_id(engine, nid) for nid in order}
+    displayed = list(order[:top_k])
+    # Only the displayed unique-doc prefix is "already ranked". Papers that sit
+    # deeper in the aggregated pool (or outside RRF) can still be spliced.
+    seen_docs = {node_document_id(engine, nid) for nid in displayed}
     extra: List[str] = []
     for nid in bm25_ids[:head]:
         if nid in dense:
@@ -263,8 +311,8 @@ def rescue_lexical_documents(
         if len(extra) >= m:
             break
     if not extra:
-        return list(order[:top_k])
+        return displayed
     extra_set = set(extra)
-    kept = [nid for nid in order if nid not in extra_set]
+    kept = [nid for nid in displayed if nid not in extra_set]
     insert_at = min(max(slot, 0), max(0, top_k - len(extra)))
     return (kept[:insert_at] + extra + kept[insert_at:])[:top_k]

@@ -15,6 +15,7 @@ from basinrag.retriever.fusion import (
     diversify_by_document,
     index_is_flat,
     multi_signal_drf,
+    rank_documents_first_chunk,
     ranked_ids,
     rescue_lexical_documents,
     resolve_hybrid_alpha,
@@ -484,6 +485,20 @@ def test_index_is_flat_and_resolve_hybrid_alpha():
     longdoc.graph.add_node("c1", chunk_index=1)
     assert index_is_flat(longdoc) is False
     assert resolve_hybrid_alpha(longdoc) == pytest.approx(0.40)
+
+
+def test_rank_documents_first_chunk_uses_max_score_over_full_order():
+    import networkx as nx
+
+    engine = SimpleNamespace(graph=nx.Graph())
+    engine.graph.add_node("a0", metadata={"doc_id": "A"}, source="A")
+    engine.graph.add_node("a1", metadata={"doc_id": "A"}, source="A")
+    engine.graph.add_node("b0", metadata={"doc_id": "B"}, source="B")
+    engine.graph.add_node("c0", metadata={"doc_id": "C"}, source="C")
+    scores = {"a0": 3.0, "a1": 2.9, "b0": 2.5, "c0": 2.4}
+    order = ["a0", "a1", "b0", "c0"]
+    assert rank_documents_first_chunk(engine, order, scores) == ["a0", "b0", "c0"]
+    assert rank_documents_first_chunk(engine, order, scores, max_docs=2) == ["a0", "b0"]
 
 
 def test_diversify_by_document_round_robins_after_max_chunk_score():

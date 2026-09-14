@@ -111,6 +111,8 @@ def test_default_mode_keeps_rrf_seed_order_across_routes(monkeypatch, search_typ
             "use_hop_prior": False,
             "use_multi_signal_drf": False,
             "expand_graph": False,
+            "use_topo_channel": False,
+            "topo_channel_beta": 0.15,
         }
     ]
 
@@ -413,6 +415,90 @@ def test_hybrid_longdoc_ranks_documents_before_repeating_chunks():
         "question", np.array([1.0, 0.0]), top_k=2, use_confidence_gate=False
     )
     assert [item["id"] for item in hits] == ["a0", "b0"]
+
+
+def test_hybrid_longdoc_aggregates_unique_docs_over_full_rrf_pool():
+    n_a = 15
+    a_ids = [f"a{i}" for i in range(n_a)]
+
+    class _BM25:
+        n = n_a + 1
+
+        def score(self, _query, top_k):
+            rows = [(nid, 20.0 - i * 0.1) for i, nid in enumerate(a_ids)]
+            rows.append(("b0", 1.0))
+            return rows[:top_k]
+
+    class _DenseSearch:
+        def dense_hits(self, _query_embedding, top_k):
+            rows = [{"id": nid, "score": 0.99 - i * 0.001} for i, nid in enumerate(a_ids)]
+            rows.append({"id": "b0", "score": 0.50})
+            return rows[:top_k]
+
+    engine = _Engine()
+    for i, nid in enumerate(a_ids):
+        engine.graph.add_node(
+            nid,
+            text=nid,
+            embedding=np.array([1.0, 0.0], dtype=np.float32),
+            chunk_index=i + 1,
+            source="paper-a",
+            metadata={"doc_id": "paper-a"},
+        )
+    engine.graph.add_node(
+        "b0",
+        text="b0",
+        embedding=np.array([1.0, 0.0], dtype=np.float32),
+        chunk_index=0,
+        source="paper-b",
+        metadata={"doc_id": "paper-b"},
+    )
+    engine.basins = {"b": object()}
+    engine.bm25 = _BM25()
+    search = HybridSearch(engine, _DenseSearch())
+    hits = search.search_nodes(
+        "question", np.array([1.0, 0.0]), top_k=2, use_confidence_gate=False
+    )
+    assert [item["id"] for item in hits] == ["a0", "b0"]
+    pool = search.search_nodes(
+        "question",
+        np.array([1.0, 0.0]),
+        top_k=2,
+        use_confidence_gate=False,
+        document_pool=True,
+        max_docs=8,
+    )
+    assert [item["id"] for item in pool[:2]] == ["a0", "b0"]
+    assert len(pool) == 2
+
+
+def test_hybrid_flat_document_pool_stays_a_node_cut():
+    class _BM25:
+        n = 2
+
+        def score(self, _query, top_k):
+            return [("seed-a", 1.0), ("seed-b", 0.5)][:top_k]
+
+    class _DenseSearch:
+        def dense_hits(self, _query_embedding, top_k):
+            return [{"id": "seed-a", "score": 0.9}, {"id": "seed-b", "score": 0.8}][:top_k]
+
+    engine = _Engine()
+    engine.bm25 = _BM25()
+    search = HybridSearch(engine, _DenseSearch())
+    baseline = search.search_nodes(
+        "question", np.array([1.0, 0.0]), top_k=2, use_confidence_gate=False
+    )
+    pooled = search.search_nodes(
+        "question",
+        np.array([1.0, 0.0]),
+        top_k=2,
+        use_confidence_gate=False,
+        document_pool=True,
+        max_docs=100,
+    )
+    assert [item["id"] for item in baseline] == ["seed-a", "seed-b"]
+    assert [item["id"] for item in pooled] == [item["id"] for item in baseline]
 
 
 def test_hybrid_longdoc_requests_a_deeper_candidate_pool():

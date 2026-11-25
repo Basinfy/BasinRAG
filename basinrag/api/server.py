@@ -201,10 +201,14 @@ def _http_rate_address(request: Request) -> str:
     return _rate_client_ip(peer, request.headers.get("x-forwarded-for"))
 
 
+ALLOWED_FILTER_KEYS = frozenset({"doc_id", "source", "file_path", "kind"})
+
+
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=2, max_length=1000)
     search_type: SearchType = "auto"
     top_k: int = Field(5, ge=1, le=50)
+    filters: dict[str, str | list[str]] | None = None
 
     @field_validator("query")
     @classmethod
@@ -213,6 +217,32 @@ class QueryRequest(BaseModel):
         if len(value) < 2:
             raise ValueError("query must contain at least two non-whitespace characters")
         return value
+
+    @field_validator("filters")
+    @classmethod
+    def validate_filters(cls, value: dict[str, str | list[str]] | None) -> dict[str, str | list[str]] | None:
+        if value is None:
+            return None
+        if len(value) > 4:
+            raise ValueError("at most 4 filter keys are allowed")
+        cleaned: dict[str, str | list[str]] = {}
+        for raw_key, raw_val in value.items():
+            key = raw_key.strip()
+            if key not in ALLOWED_FILTER_KEYS:
+                raise ValueError(f"unsupported filter key: {key!r}")
+            if isinstance(raw_val, list):
+                if not raw_val or len(raw_val) > 32:
+                    raise ValueError(f"filter {key!r} must have 1 to 32 values")
+                items = [item.strip() for item in raw_val if item.strip()]
+                if len(items) != len(raw_val) or any(len(item) > 256 for item in items):
+                    raise ValueError(f"invalid value in filter {key!r}")
+                cleaned[key] = items
+            else:
+                text = raw_val.strip()
+                if not text or len(text) > 256:
+                    raise ValueError(f"invalid value for filter {key!r}")
+                cleaned[key] = text
+        return cleaned or None
 
 
 class SearchResult(BaseModel):
@@ -337,7 +367,13 @@ def readyz():
 @limiter.limit("30/minute")
 async def query_endpoint(request: Request, body: QueryRequest):
     rag = _get_rag()
-    docs = await rag.aquery(body.query, search_type=body.search_type, top_k=body.top_k)
+    docs = (
+        await rag.aquery(
+            body.query, search_type=body.search_type, top_k=body.top_k, filters=body.filters
+        )
+        if body.filters is not None
+        else await rag.aquery(body.query, search_type=body.search_type, top_k=body.top_k)
+    )
     results = []
     for rank, document in enumerate(docs, 1):
         metadata = document.metadata or {}
@@ -396,10 +432,19 @@ async def websocket_chat(websocket: WebSocket):
     async def generate(request_data, request_id):
         async def _run_generation():
             live = _get_rag()
-            packet = await live.abrief(
-                request_data.query,
-                search_type=request_data.search_type,
-                top_k=request_data.top_k,
+            packet = (
+                await live.abrief(
+                    request_data.query,
+                    search_type=request_data.search_type,
+                    top_k=request_data.top_k,
+                    filters=request_data.filters,
+                )
+                if getattr(request_data, "filters", None) is not None
+                else await live.abrief(
+                    request_data.query,
+                    search_type=request_data.search_type,
+                    top_k=request_data.top_k,
+                )
             )
             live = _get_rag()
             budgeted_fn = getattr(live, "_budgeted_rag_prompts_with_refs", None)

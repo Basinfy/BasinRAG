@@ -1,6 +1,6 @@
 from collections import deque
 import threading
-from typing import ClassVar, List, Any, Optional
+from typing import Any, ClassVar, List, Mapping, Optional
 import numpy as np
 from pydantic import ConfigDict
 from ..contracts import SearchType
@@ -11,7 +11,7 @@ from langchain_core.documents import Document
 from .local_search import TopologicalLocalSearch
 from .global_search import TopologicalGlobalSearch
 from .hybrid_search import HybridSearch
-from .fusion import index_is_flat
+from .fusion import DOC_AGG_DEFAULT_ALPHA, index_is_flat, resolve_allowed_node_ids
 from .reranker import CrossEncoderReranker
 from .router import IntelligentQueryRouter
 from .briefing import BriefingPacket, cap_satellite, interleave_by_mass
@@ -29,6 +29,8 @@ class BasinRAGRetriever(BaseRetriever):
     ranking_mode: str = "hybrid_rrf"
     expand_graph: bool = False
     topo_channel_beta: float = 0.15
+    use_diff_prf: bool = False
+    doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA
     # Max non-seed context nodes from the same document/file in one briefing.
     BASIN_CONTEXT_PER_SOURCE: ClassVar[int] = 2
 
@@ -109,7 +111,12 @@ class BasinRAGRetriever(BaseRetriever):
         return emb
 
     def brief(
-        self, query: str, search_type: Optional[SearchType] = None, top_k: Optional[int] = None
+        self,
+        query: str,
+        search_type: Optional[SearchType] = None,
+        top_k: Optional[int] = None,
+        *,
+        filters: Optional[Mapping[str, Any]] = None,
     ) -> BriefingPacket:
         strategy = search_type if search_type is not None else self.search_type
         k = top_k if top_k is not None else self.top_k
@@ -117,6 +124,9 @@ class BasinRAGRetriever(BaseRetriever):
             raise ValueError("search_type must be one of: auto, local, global, hybrid")
         if not 1 <= int(k) <= 50:
             raise ValueError("top_k must be between 1 and 50")
+        allowed_ids = resolve_allowed_node_ids(self.engine, filters) if filters is not None else None
+        if allowed_ids is not None and not allowed_ids:
+            return BriefingPacket()
         query_emb = self._encode_query(query)
         assert self._local is not None
         assert self._global is not None
@@ -139,16 +149,25 @@ class BasinRAGRetriever(BaseRetriever):
         expand = bool(experimental or self.expand_graph)
         if self.expand_graph and not experimental and index_is_flat(self.engine):
             expand = False
+        search_kwargs: dict[str, Any] = {
+            "top_k": max(k * 2, 20),
+            "use_confidence_gate": False,
+            "use_hop_prior": experimental,
+            "use_multi_signal_drf": experimental,
+            "expand_graph": expand,
+            "use_topo_channel": use_topo_channel,
+            "topo_channel_beta": self.topo_channel_beta,
+        }
+        if self.use_diff_prf:
+            search_kwargs["use_diff_prf"] = True
+        if float(self.doc_agg_alpha) != DOC_AGG_DEFAULT_ALPHA:
+            search_kwargs["doc_agg_alpha"] = float(self.doc_agg_alpha)
+        if filters is not None:
+            search_kwargs["filters"] = filters
         nodes = self._hybrid.search_nodes(
             query,
             query_emb,
-            top_k=max(k * 2, 20),
-            use_confidence_gate=False,
-            use_hop_prior=experimental,
-            use_multi_signal_drf=experimental,
-            expand_graph=expand,
-            use_topo_channel=use_topo_channel,
-            topo_channel_beta=self.topo_channel_beta,
+            **search_kwargs,
         )
         if not nodes:
             return packet
@@ -184,10 +203,13 @@ class BasinRAGRetriever(BaseRetriever):
         elif strategy == "global":
             parts = self._global_search(query, k, query_emb)
             for part in parts:
+                part_nids = list(part.get("node_ids") or [])
+                if allowed_ids is not None and not any(nid in allowed_ids for nid in part_nids):
+                    continue
                 l3 = cap_satellite(part.get("l3") or "")
                 if l3 and l3 not in packet.satellites:
                     packet.satellites.append(l3)
-                for nid, text in zip(part.get("node_ids") or [], part.get("hubs") or []):
+                for nid, text in zip(part_nids, part.get("hubs") or []):
                     context_nodes.append({"id": nid, "text": text})
 
         context_nodes.extend(self._basin_context_nodes(final_seed_ids, max(k, 1)))
@@ -196,6 +218,8 @@ class BasinRAGRetriever(BaseRetriever):
         for item in context_nodes:
             nid = item.get("id")
             if not nid or nid in seen or nid not in self.engine.graph:
+                continue
+            if allowed_ids is not None and nid not in allowed_ids:
                 continue
             seen.add(nid)
             deduped_context.append(item)

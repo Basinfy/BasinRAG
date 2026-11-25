@@ -9,7 +9,7 @@ import math
 import os
 from importlib.metadata import PackageNotFoundError, version as package_version
 from threading import local
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -234,6 +234,32 @@ def stem_token(tok: str, lang: Optional[str] = None) -> str:
 
 
 
+def bm25_node_text(node_data: Mapping[str, Any]) -> str:
+    """Compose lexical BM25 text from body plus semantic/structural metadata.
+
+    Intentionally ignores opaque IDs (e.g., numeric SciFact ``doc_id`` or raw
+    ``source``) so flat controls stay bit-for-bit invariant while code and
+    titled documents surface path, symbol, title, and section terms.
+    """
+    text = str(node_data.get("text") or "")
+    meta = node_data.get("metadata") or {}
+    if not isinstance(meta, Mapping):
+        return text
+    header_parts: List[str] = []
+    file_path = str(meta.get("file_path") or "").strip()
+    if file_path:
+        norm_path = file_path.replace("\\", "/")
+        header_parts.append(norm_path)
+        header_parts.append(norm_path.replace("/", " "))
+    for key in ("symbol", "parent_symbol", "title", "section"):
+        val = str(meta.get(key) or "").strip()
+        if val and val not in header_parts:
+            header_parts.append(val)
+    if not header_parts:
+        return text
+    return " ".join(header_parts) + "\n" + text
+
+
 class BM25Index:
     def __init__(self, *, stemming: bool = False) -> None:
         self.doc_ids: List[str] = []
@@ -327,8 +353,17 @@ class BM25Index:
         df = self.df.get(term, 0)
         return math.log((self.n - df + 0.5) / (df + 0.5) + 1.0)
 
-    def score(self, query: str, top_k: int = 10) -> List[Tuple[str, float]]:
-        if self.n == 0:
+    def score(
+        self,
+        query: str,
+        top_k: int = 10,
+        *,
+        term_weights: Optional[Mapping[str, float]] = None,
+        allowed_doc_ids: Optional[Set[str]] = None,
+    ) -> List[Tuple[str, float]]:
+        if self.n == 0 or top_k <= 0:
+            return []
+        if allowed_doc_ids is not None and not allowed_doc_ids:
             return []
         if self.postings and len(self._term_to_idx) != len(self.postings):
             self._compile_csr()
@@ -345,6 +380,7 @@ class BM25Index:
         for term in tokenize(query):
             if stop_lang is not None and term in _STOP_BY_LANG.get(stop_lang, set()):
                 continue
+            raw_term = term
             if self.stemming and stem_lang is not None:
                 term = stem_token(term, lang=stem_lang)
             tid = self._term_to_idx.get(term)
@@ -356,11 +392,15 @@ class BM25Index:
                 continue
             has_hit = True
             idf = self._idf(term)
+            w = 1.0
+            if term_weights:
+                raw_w = term_weights.get(raw_term, term_weights.get(term, 1.0))
+                w = max(0.1, min(4.0, float(raw_w)))
             doc_indices = self._postings_doc_ids[start:end]
             tfs = self._postings_tf[start:end]
             dls = self._doc_len_arr[doc_indices]
             denom = tfs + K1 * (1.0 - B + B * dls / avgdl)
-            contrib = idf * (tfs * (K1 + 1.0) / denom)
+            contrib = (idf * w) * (tfs * (K1 + 1.0) / denom)
             np.add.at(scores, doc_indices, contrib)
 
         if not has_hit:
@@ -368,8 +408,14 @@ class BM25Index:
         nonzero = np.flatnonzero(scores > 0.0)
         if len(nonzero) == 0:
             return []
+        if allowed_doc_ids is not None:
+            nonzero_list = [int(i) for i in nonzero if self.doc_ids[int(i)] in allowed_doc_ids]
+            if not nonzero_list:
+                return []
+        else:
+            nonzero_list = [int(i) for i in nonzero]
         ranked = sorted(
-            ((int(i), float(scores[i])) for i in nonzero),
+            ((i, float(scores[i])) for i in nonzero_list),
             key=lambda x: (-x[1], self.doc_ids[x[0]]),
         )[:top_k]
         return [(self.doc_ids[i], s) for i, s in ranked]

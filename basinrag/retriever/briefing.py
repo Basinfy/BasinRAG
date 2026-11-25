@@ -1,9 +1,14 @@
 """Token-budgeted briefing: L0 hubs, L1/L2 neighbors, L3 satellites."""
 from __future__ import annotations
 
+import ast
+import hashlib
 import re
+import textwrap
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, TypeVar
+
+from ..core.ids import tokenize
 
 MIN_CONFIDENCE = 0.15
 SATELLITE_CHARS = 400
@@ -258,6 +263,110 @@ class SubmodularBudgetPacker:
         )
 
 
+def compact_code_signature(text: str) -> Optional[str]:
+    """Extract decorators + Python def/class signature + docstring for tight budgets.
+
+    Implements the Rivet representation ladder fallback (full snippet ->
+    signature) when a full neighbor code unit overflows the remaining budget.
+    Returns ``None`` if ``text`` is not a Python definition or if compacting
+    saves less than 10% of characters.
+    """
+    raw = (text or "").strip()
+    if not raw or not re.search(r"^(?:[ \t]*@[^\n]+\n)*[ \t]*(?:async[ \t]+def|def|class)\s+\w+", raw, re.MULTILINE):
+        return None
+    dedented = textwrap.dedent(raw)
+    lines = dedented.splitlines()
+    if len(lines) <= 2:
+        return None
+
+    sig_lines: Optional[List[str]] = None
+    try:
+        tree = ast.parse(dedented)
+    except SyntaxError:
+        tree = None
+
+    if tree is not None and tree.body and isinstance(
+        tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    ):
+        node = tree.body[0]
+        body = getattr(node, "body", [])
+        if body:
+            end_hdr = int(getattr(body[0], "lineno", 1)) - 1
+            if isinstance(body[0], ast.Expr):
+                doc_val = body[0].value
+                if isinstance(doc_val, ast.Constant) and isinstance(doc_val.value, str):
+                    end_hdr = int(getattr(body[0], "end_lineno", end_hdr) or end_hdr)
+            sig_lines = lines[: max(1, end_hdr)]
+
+    if sig_lines is None:
+        collected: List[str] = []
+        depth = 0
+        seen_def = False
+        for line in lines:
+            stripped = line.strip()
+            collected.append(line)
+            if not seen_def and re.match(r"^(?:async\s+def|def|class)\s+", stripped):
+                seen_def = True
+            if seen_def:
+                depth += line.count("(") + line.count("[") - line.count(")") - line.count("]")
+                if depth <= 0 and stripped.endswith(":"):
+                    break
+        sig_lines = collected if seen_def else []
+
+    if not sig_lines:
+        return None
+    compact = "\n".join(sig_lines).rstrip()
+    if not compact or len(compact) >= int(len(raw) * 0.90):
+        return None
+    return compact + "\n    ..."
+
+
+def prune_redundant_texts(
+    texts: Sequence[str],
+    *,
+    baseline_texts: Sequence[str] = (),
+    jaccard_threshold: float = 0.80,
+) -> List[int]:
+    """Return ordered indices dropping normalized duplicates and near-duplicate texts."""
+    seen_hashes: set[str] = set()
+    accepted_tokens: List[set[str]] = []
+
+    def _norm(val: str) -> str:
+        return " ".join((val or "").split()).lower()
+
+    for base in baseline_texts:
+        norm = _norm(base)
+        if not norm:
+            continue
+        seen_hashes.add(hashlib.sha256(norm.encode("utf-8")).hexdigest())
+        toks = set(tokenize(norm))
+        if len(toks) >= 6:
+            accepted_tokens.append(toks)
+
+    kept: List[int] = []
+    for idx, raw in enumerate(texts):
+        norm = _norm(raw)
+        if not norm:
+            continue
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        if digest in seen_hashes:
+            continue
+        toks = set(tokenize(norm))
+        if len(toks) >= 6:
+            redundant = False
+            for prev in accepted_tokens:
+                union = len(toks | prev)
+                if union > 0 and (len(toks & prev) / union) >= jaccard_threshold:
+                    redundant = True
+                    break
+            if redundant:
+                continue
+            accepted_tokens.append(toks)
+        seen_hashes.add(digest)
+        kept.append(idx)
+    return kept
+
+
 @dataclass
 class BriefingPacket:
     hubs: List[str] = field(default_factory=list)
@@ -312,8 +421,13 @@ class BriefingPacket:
                 if count(_render()) > max_tokens:
                     sections["Hubs"][idx] = prev
 
+        neighbor_indices = prune_redundant_texts(
+            self.neighbors, baseline_texts=sections["Hubs"]
+        )
+        pruned_neighbors = [self.neighbors[i] for i in neighbor_indices]
+
         for label, raw_items in (
-            ("Neighbors", self.neighbors),
+            ("Neighbors", pruned_neighbors),
             ("Satellites", [cap_satellite(s) for s in self.satellites[:MAX_SATELLITES]]),
         ):
             for raw in raw_items:
@@ -321,8 +435,18 @@ class BriefingPacket:
                 if not item:
                     continue
                 sections[label].append(item)
-                if count(_render()) > max_tokens:
-                    sections[label].pop()
+                if count(_render()) <= max_tokens:
+                    continue
+                sections[label].pop()
+                if label == "Neighbors":
+                    sig = compact_code_signature(item)
+                    if sig:
+                        sections[label].append(sig)
+                        if count(_render()) <= max_tokens:
+                            continue
+                        sections[label].pop()
+                if max_tokens - count(_render()) < 12:
                     break
+                continue
 
         return _render()

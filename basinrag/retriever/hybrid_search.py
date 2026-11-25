@@ -2,18 +2,22 @@ from __future__ import annotations
 
 from collections import deque
 import math
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
+from ..core.ids import extract_code_identifiers, extract_dotted_paths, tokenize
 from ..core.topology import BasinTopologyEngine
-from ..indexer.bm25 import BM25Index
+from ..indexer.bm25 import BM25Index, bm25_node_text
 from .briefing import MIN_CONFIDENCE
+from .diff_prf import DIFF_DEFAULT_K, diff_reformulate
 from .fusion import (
     DEFAULT_HOP_MISSING,
+    DOC_AGG_DEFAULT_ALPHA,
     LONGDOC_CANDIDATE_K_MIN,
     LONGDOC_CANDIDATE_K_MULT,
     LONGDOC_UNION_BM25_DOCS,
+    apply_code_mention_prior,
     apply_hop_prior,
     diversify_by_document,
     index_is_flat,
@@ -21,6 +25,7 @@ from .fusion import (
     rank_documents_first_chunk,
     ranked_ids,
     rescue_lexical_documents,
+    resolve_allowed_node_ids,
     resolve_hybrid_alpha,
     unique_document_membership,
     weighted_rrf,
@@ -52,6 +57,24 @@ class HybridSearch:
         self.engine = engine
         self.local_search = local_search
         self._bm25: Optional[BM25Index] = getattr(engine, "bm25", None)
+        self._code_meta_cache: Optional[Tuple[int, str, bool]] = None
+
+    def _has_code_metadata(self) -> bool:
+        graph = getattr(self.engine, "graph", None)
+        if graph is None:
+            return False
+        n = int(graph.number_of_nodes())
+        build_id = str(getattr(self.engine, "build_id", "") or "")
+        if self._code_meta_cache is not None and self._code_meta_cache[:2] == (n, build_id):
+            return self._code_meta_cache[2]
+        found = False
+        for _, data in graph.nodes(data=True):
+            meta = data.get("metadata") or {}
+            if isinstance(meta, dict) and (meta.get("file_path") or meta.get("symbol")):
+                found = True
+                break
+        self._code_meta_cache = (n, build_id, found)
+        return found
 
     def _rebuild_bm25(self):
         if self._bm25 is None:
@@ -60,7 +83,7 @@ class HybridSearch:
         if not nodes:
             return
         ids = [n[0] for n in nodes]
-        texts = [n[1].get("text", "") for n in nodes]
+        texts = [bm25_node_text(n[1]) for n in nodes]
         self._bm25.build(ids, texts)
 
     @staticmethod
@@ -132,7 +155,7 @@ class HybridSearch:
         for nid in fringe_src:
             if nid not in seed_set and self.engine.graph.degree(nid) >= hub_threshold:
                 continue
-            for edge_type in ("virtual-edge", "contains", "import"):
+            for edge_type in ("virtual-edge", "contains", "import", "calls"):
                 branched = 0
                 for nbr in self.local_search._neighbors_of_type(nid, edge_type):
                     if _add(nbr):
@@ -179,6 +202,10 @@ class HybridSearch:
         topo_channel_beta: float = 0.15,
         document_pool: bool = False,
         max_docs: Optional[int] = None,
+        use_diff_prf: bool = False,
+        diff_k: int = DIFF_DEFAULT_K,
+        doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA,
+        filters: Optional[Mapping[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Fuse BM25 + dense (+ optional topo) and rank nodes.
 
@@ -187,8 +214,16 @@ class HybridSearch:
         ``document_pool=True`` returns that unique-document pool without rescue
         (ceiling study); ``max_docs`` truncates it.
         """
+        allowed_ids = resolve_allowed_node_ids(self.engine, filters) if filters is not None else None
+        if allowed_ids is not None and not allowed_ids:
+            return []
+
         if self._bm25 is None or self._bm25.n == 0:
-            hits = self.local_search.dense_hits(query_embedding, top_k=top_k)
+            hits = (
+                self.local_search.dense_hits(query_embedding, top_k=top_k, allowed_ids=allowed_ids)
+                if allowed_ids is not None
+                else self.local_search.dense_hits(query_embedding, top_k=top_k)
+            )
             if use_confidence_gate and (not hits or hits[0]["score"] < MIN_CONFIDENCE):
                 return []
             for item in hits:
@@ -208,16 +243,59 @@ class HybridSearch:
         # Topo channel is a no-op on flat corpora (SciFact control).
         if use_topo_channel and not long_doc:
             use_topo_channel = False
+        has_code = self._has_code_metadata()
+        term_weights: Optional[Dict[str, float]] = None
+        if has_code:
+            code_tokens: Set[str] = set()
+            for code_item in extract_code_identifiers(query) + extract_dotted_paths(query):
+                for tok in tokenize(code_item):
+                    if len(tok) >= 2:
+                        code_tokens.add(tok)
+            if code_tokens:
+                term_weights = {tok: 1.5 for tok in code_tokens}
+
         ck = self.resolve_candidate_k(top_k, candidate_k, long_doc=long_doc)
-        bm25_hits = self._bm25.score(query, top_k=ck)
+        bm25_kwargs: Dict[str, Any] = {}
+        if term_weights is not None:
+            bm25_kwargs["term_weights"] = term_weights
+        if allowed_ids is not None:
+            bm25_kwargs["allowed_doc_ids"] = allowed_ids
+        bm25_hits = (
+            self._bm25.score(query, top_k=ck, **bm25_kwargs)
+            if bm25_kwargs
+            else self._bm25.score(query, top_k=ck)
+        )
         if long_doc:
             expanded_query = self._lexical_expand_query(query, bm25_hits)
             if expanded_query != query:
-                bm25_hits = union_bm25_hits(
-                    bm25_hits, self._bm25.score(expanded_query, top_k=ck)
+                sec_hits = (
+                    self._bm25.score(expanded_query, top_k=ck, **bm25_kwargs)
+                    if bm25_kwargs
+                    else self._bm25.score(expanded_query, top_k=ck)
                 )
+                bm25_hits = union_bm25_hits(bm25_hits, sec_hits)
         bm25_ids = [nid for nid, _ in bm25_hits]
-        semantic = self.local_search.dense_hits(query_embedding, top_k=ck)
+        semantic = (
+            self.local_search.dense_hits(query_embedding, top_k=ck, allowed_ids=allowed_ids)
+            if allowed_ids is not None
+            else self.local_search.dense_hits(query_embedding, top_k=ck)
+        )
+        if use_diff_prf and len(semantic) >= 2 and getattr(self.engine, "graph", None) is not None:
+            fb_embs = []
+            for item in semantic[: max(2, int(diff_k))]:
+                nid = item.get("id")
+                if nid in self.engine.graph:
+                    emb = self.engine.graph.nodes[nid].get("embedding")
+                    if emb is not None:
+                        fb_embs.append(emb)
+            if len(fb_embs) >= 2:
+                q_prime = diff_reformulate(query_embedding, fb_embs)
+                if not np.allclose(q_prime, query_embedding, atol=1e-6):
+                    semantic = (
+                        self.local_search.dense_hits(q_prime, top_k=ck, allowed_ids=allowed_ids)
+                        if allowed_ids is not None
+                        else self.local_search.dense_hits(q_prime, top_k=ck)
+                    )
         semantic_ids = [item["id"] for item in semantic]
 
         best_dense = semantic[0]["score"] if semantic else 0.0
@@ -232,6 +310,8 @@ class HybridSearch:
             expanded_ids = self._expand_graph_candidates(
                 seed_pool, max_extra=expand_max_extra, sequential_radius=2
             )
+            if allowed_ids is not None:
+                expanded_ids = [nid for nid in expanded_ids if nid in allowed_ids]
 
         all_candidate_ids = list(dict.fromkeys(bm25_ids + semantic_ids + expanded_ids))
         candidate_set = set(all_candidate_ids)
@@ -292,6 +372,8 @@ class HybridSearch:
             topo_ids=topo_ids,
             beta=beta,
         )
+        if has_code:
+            scores = apply_code_mention_prior(self.engine, query, scores)
         if use_hop_prior:
             scores = apply_hop_prior(scores, hops, enabled=True, missing=hop_missing)
 
@@ -310,16 +392,34 @@ class HybridSearch:
             if document_pool:
                 # Ceiling study (`document_pool=True`) returns 1 representative per
                 # unique document over the full RRF pool without rescue or top_k cut.
-                order = rank_documents_first_chunk(
-                    self.engine, order, scores, max_docs=max_docs
-                )
+                if float(doc_agg_alpha) != DOC_AGG_DEFAULT_ALPHA:
+                    order = rank_documents_first_chunk(
+                        self.engine,
+                        order,
+                        scores,
+                        max_docs=max_docs,
+                        doc_agg_alpha=doc_agg_alpha,
+                    )
+                else:
+                    order = rank_documents_first_chunk(
+                        self.engine, order, scores, max_docs=max_docs
+                    )
             else:
-                # Production long-doc ranking orders unique documents first by max
+                # Production long-doc ranking orders unique documents first by aggregated
                 # chunk score, then round-robins additional chunks when top_k
                 # exceeds the number of distinct documents (including single-doc).
-                diversified = diversify_by_document(
-                    self.engine, order, scores, max(top_k, len(order))
-                )
+                if float(doc_agg_alpha) != DOC_AGG_DEFAULT_ALPHA:
+                    diversified = diversify_by_document(
+                        self.engine,
+                        order,
+                        scores,
+                        max(top_k, len(order)),
+                        doc_agg_alpha=doc_agg_alpha,
+                    )
+                else:
+                    diversified = diversify_by_document(
+                        self.engine, order, scores, max(top_k, len(order))
+                    )
                 order = rescue_lexical_documents(
                     self.engine, diversified, bm25_ids, semantic_ids, top_k
                 )

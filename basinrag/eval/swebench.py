@@ -29,7 +29,7 @@ from .swebench_protocol import docker_available, build_eval_command
 DATASET_ID = "SWE-bench/SWE-bench_Lite"
 CHECKPOINT_METRIC_VERSION = "exact-path-v1"
 CHECKPOINT_PROTOCOL_REVISION = "swebench-retrieval-v2"
-CODE_CHUNKER_REVISION = "python-ast-symbols-v1"
+CODE_CHUNKER_REVISION = "python-ast-symbols-v2"
 CODE_CHUNK_SIZE = 1200
 CODE_CHUNK_OVERLAP = 150
 CODE_CHUNK_SEPARATORS = ("\nclass ", "\ndef ", "\n\n", "\n", " ")
@@ -250,6 +250,7 @@ class CodeRepoIngestor:
                     "kind": unit["kind"],
                     "parent_symbol": unit.get("parent_symbol") or "",
                     "imports": imports if unit.get("kind") == "module" else [],
+                    "calls": list(unit.get("calls") or []),
                     "start_line": unit.get("start_line"),
                     "end_line": unit.get("end_line"),
                 })
@@ -285,6 +286,7 @@ class CodeRepoIngestor:
                     "kind": meta["kind"],
                     "parent_symbol": meta["parent_symbol"],
                     "imports": list(meta.get("imports") or []),
+                    "calls": list(meta.get("calls") or []),
                     "start_line": meta.get("start_line"),
                     "end_line": meta.get("end_line"),
                 },

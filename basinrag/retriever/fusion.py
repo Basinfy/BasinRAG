@@ -8,7 +8,14 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
+
+from ..core.ids import extract_code_identifiers, extract_dotted_paths
+
+CODE_MENTION_PATH_PRIOR = 0.012
+CODE_MENTION_SYMBOL_PRIOR = 0.004
+DOC_AGG_DEFAULT_ALPHA = 0.50
+DOC_AGG_TOP_M = 3
 
 # Dense-led fusion: BM25 is a light lexical vote inside the dense pool.
 HYBRID_ALPHA = 0.15
@@ -207,17 +214,99 @@ def node_document_id(engine: Any, nid: str) -> str:
     return str(meta.get("doc_id") or data.get("source") or nid)
 
 
+def aggregate_document_scores(
+    by_doc: Mapping[str, Sequence[str]],
+    scores: Mapping[str, float],
+    *,
+    alpha: float = DOC_AGG_DEFAULT_ALPHA,
+    top_m: int = DOC_AGG_TOP_M,
+) -> Dict[str, float]:
+    """Score each document via monotone hybrid max + zero-padded top-m mean."""
+    a = max(0.0, min(1.0, float(alpha)))
+    m = max(1, int(top_m))
+    out: Dict[str, float] = {}
+    for doc, nids in by_doc.items():
+        vals = sorted((max(0.0, float(scores.get(nid, 0.0))) for nid in nids), reverse=True)
+        if not vals:
+            out[doc] = 0.0
+        elif a >= 1.0 or m == 1:
+            out[doc] = vals[0]
+        else:
+            out[doc] = a * vals[0] + (1.0 - a) * (sum(vals[:m]) / m)
+    return out
+
+
+def resolve_allowed_node_ids(
+    engine: Any,
+    filters: Optional[Mapping[str, Any]],
+) -> Optional[Set[str]]:
+    """Resolve graph node IDs matching all metadata filter clauses (AND semantics)."""
+    if not filters:
+        return None
+    graph = getattr(engine, "graph", None)
+    if graph is None:
+        return set()
+
+    normalized_clauses: List[tuple[str, Set[str]]] = []
+    for raw_key, raw_val in filters.items():
+        key = str(raw_key or "").strip()
+        if not key:
+            continue
+        if isinstance(raw_val, (list, tuple, set, frozenset)):
+            vals = {str(v).strip() for v in raw_val if str(v).strip()}
+        elif raw_val is not None:
+            single = str(raw_val).strip()
+            vals = {single} if single else set()
+        else:
+            vals = set()
+        if not vals:
+            return set()
+        if key in ("source", "file_path"):
+            vals = vals | {v.replace("\\", "/") for v in vals}
+        normalized_clauses.append((key, vals))
+
+    if not normalized_clauses:
+        return None
+
+    allowed: Set[str] = set()
+    for nid, data in graph.nodes(data=True):
+        meta = data.get("metadata") or {}
+        ok = True
+        for key, expected in normalized_clauses:
+            if key == "doc_id":
+                candidate = node_document_id(engine, nid)
+            elif key == "source":
+                candidate = str(data.get("source") or "").replace("\\", "/")
+            elif isinstance(meta, Mapping):
+                val = meta.get(key)
+                candidate = "" if val is None else str(val)
+                if key == "file_path":
+                    candidate = candidate.replace("\\", "/")
+            else:
+                candidate = ""
+            if candidate not in expected:
+                ok = False
+                break
+        if ok:
+            allowed.add(str(nid))
+    return allowed
+
+
 def rank_documents_first_chunk(
     engine: Any,
     order: Sequence[str],
     scores: Dict[str, float],
     max_docs: Optional[int] = None,
+    *,
+    doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA,
+    doc_agg_top_m: int = DOC_AGG_TOP_M,
 ) -> List[str]:
-    """One representative node per document, ranked by max chunk score.
+    """One representative node per document, ranked by multi-chunk doc aggregation.
 
-    Walks the full node ``order`` (the RRF pool). Does not cut at ``top_k``
-    nodes: a paper whose best chunk sits at rank 80 still appears as its own
-    document. Flat 1:1 indexes return ``order`` unchanged aside from ``max_docs``.
+    Combines max chunk score with top-m mean via ``doc_agg_alpha`` (default 0.50;
+    pass ``1.0`` for legacy max-chunk behavior). Walks the full RRF node ``order``
+    and does not cut at ``top_k``; flat 1:1 indexes return ``order`` unchanged aside
+    from ``max_docs``.
     """
     if not order:
         return []
@@ -226,10 +315,12 @@ def rank_documents_first_chunk(
         by_doc[node_document_id(engine, nid)].append(nid)
     if len(by_doc) == len(order) and max_docs is None:
         return list(order)
-    doc_score = {
-        doc: max(float(scores.get(nid, 0.0)) for nid in nids)
-        for doc, nids in by_doc.items()
-    }
+    doc_score = aggregate_document_scores(
+        by_doc,
+        scores,
+        alpha=doc_agg_alpha,
+        top_m=doc_agg_top_m,
+    )
     docs_ranked = sorted(doc_score, key=lambda doc: (-doc_score[doc], str(doc)))
     out: List[str] = []
     for doc in docs_ranked:
@@ -244,22 +335,27 @@ def diversify_by_document(
     order: Sequence[str],
     scores: Dict[str, float],
     top_k: int,
+    *,
+    doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA,
+    doc_agg_top_m: int = DOC_AGG_TOP_M,
 ) -> List[str]:
-    """Rank documents by max chunk score, then round-robin chunks.
+    """Rank documents by aggregated multi-chunk score, then round-robin chunks.
 
-    Long-doc first-stage: a paper with many mid chunks must not occupy the
-    entire top-k before a second paper's best chunk is seen. Flat one-node
-    corpora are a no-op (each id is already its document).
+    Uses ``aggregate_document_scores`` (default ``doc_agg_alpha=0.50``, pass ``1.0``
+    for legacy max-chunk scoring) so documents with multiple corroborating chunks
+    beat isolated false positives. Flat one-node corpora are invariant.
     """
     if top_k <= 0 or not order:
         return []
     by_doc: Dict[str, List[str]] = defaultdict(list)
     for nid in order:
         by_doc[node_document_id(engine, nid)].append(nid)
-    doc_score = {
-        doc: max(scores.get(nid, 0.0) for nid in nids)
-        for doc, nids in by_doc.items()
-    }
+    doc_score = aggregate_document_scores(
+        by_doc,
+        scores,
+        alpha=doc_agg_alpha,
+        top_m=doc_agg_top_m,
+    )
     docs_ranked = sorted(doc_score, key=lambda doc: (-doc_score[doc], str(doc)))
     queues = {doc: deque(by_doc[doc]) for doc in docs_ranked}
     out: List[str] = []
@@ -316,3 +412,78 @@ def rescue_lexical_documents(
     kept = [nid for nid in displayed if nid not in extra_set]
     insert_at = min(max(slot, 0), max(0, top_k - len(extra)))
     return (kept[:insert_at] + extra + kept[insert_at:])[:top_k]
+
+
+def _symbol_short_tail(symbol: str) -> str:
+    if not symbol:
+        return ""
+    base = symbol.split("#part", 1)[0]
+    return base.split("::")[-1].split(".")[-1].strip()
+
+
+def apply_code_mention_prior(
+    engine: Any,
+    query: str,
+    scores: Dict[str, float],
+) -> Dict[str, float]:
+    """Deterministic Rivet-style prior for explicit path/symbol mentions in code corpora.
+
+    Strictly a no-op for nodes without ``file_path`` or ``symbol`` metadata so
+    flat SciFact and QASPER benchmarks remain mathematically invariant.
+    """
+    if not scores or not query:
+        return dict(scores)
+    graph = getattr(engine, "graph", None)
+    if graph is None:
+        return dict(scores)
+
+    code_ids = extract_code_identifiers(query)
+    dotted_paths = extract_dotted_paths(query)
+    if not code_ids and not dotted_paths:
+        return dict(scores)
+
+    path_needles: Set[str] = {p.lower().strip("/") for p in dotted_paths if len(p) >= 3}
+    for cid in code_ids:
+        low = cid.lower().strip("/")
+        if "/" in low or low.endswith((".py", ".ts", ".js", ".go", ".rs", ".java", ".c", ".h", ".cpp")):
+            path_needles.add(low)
+
+    exact_syms: Set[str] = {c for c in code_ids if len(c) >= 3}
+    lower_syms: Set[str] = {c.lower() for c in code_ids if len(c) >= 4}
+
+    nodes_map = getattr(graph, "nodes", graph)
+    out = dict(scores)
+    for nid, base_score in scores.items():
+        if nid not in nodes_map:
+            continue
+        node_entry = nodes_map[nid]
+        meta = (node_entry.get("metadata") if isinstance(node_entry, Mapping) else {}) or {}
+        if not isinstance(meta, Mapping):
+            continue
+        raw_fp = str(meta.get("file_path") or "").strip()
+        raw_sym = str(meta.get("symbol") or "").strip()
+        if not raw_fp and not raw_sym:
+            continue
+
+        boost = 0.0
+        if raw_fp and path_needles:
+            fp_low = raw_fp.replace("\\", "/").lower()
+            fp_stem = fp_low.rsplit(".", 1)[0]
+            for needle in path_needles:
+                if (
+                    fp_low == needle
+                    or fp_low.endswith(f"/{needle}")
+                    or fp_stem == needle
+                    or fp_stem.endswith(f"/{needle}")
+                ):
+                    boost += CODE_MENTION_PATH_PRIOR
+                    break
+
+        if raw_sym and exact_syms:
+            tail = _symbol_short_tail(raw_sym)
+            if tail and (tail in exact_syms or (len(tail) >= 4 and tail.lower() in lower_syms)):
+                boost += CODE_MENTION_SYMBOL_PRIOR
+
+        if boost > 0.0:
+            out[nid] = float(base_score) + boost
+    return out

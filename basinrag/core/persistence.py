@@ -269,11 +269,11 @@ class BasinPersistence:
                     json.dump(basin_data, f, ensure_ascii=False)
 
             if getattr(engine, "bm25", None) is None:
-                from ..indexer.bm25 import BM25Index
+                from ..indexer.bm25 import BM25Index, bm25_node_text
                 engine.bm25 = BM25Index()
                 engine.bm25.build(
                     node_ids,
-                    [str(data.get("text", "")) for _, data in nodes],
+                    [bm25_node_text(data) for _, data in nodes],
                 )
             engine.bm25.save(os.path.join(build_dir, "bm25.json"), build_id=build_id)
 

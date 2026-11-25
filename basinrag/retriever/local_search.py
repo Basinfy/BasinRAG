@@ -1,5 +1,5 @@
 from collections import deque
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 import math
 import numpy as np
 from ..core.topology import BasinTopologyEngine
@@ -178,16 +178,62 @@ class TopologicalLocalSearch:
             hits.append((self._node_ids[int(idx)], sim))
         return hits
 
+    def _exact_filtered_hits(
+        self, query_embedding: np.ndarray, allowed_ids: Set[str], top_k: int
+    ) -> List[tuple[str, float]]:
+        q = np.asarray(query_embedding, dtype=np.float32).reshape(-1)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm <= 0.0 or not allowed_ids:
+            return []
+        q = q / q_norm
+        scored: List[tuple[str, float]] = []
+        for nid in allowed_ids:
+            if nid not in self.engine.graph:
+                continue
+            emb = self.engine.graph.nodes[nid].get("embedding")
+            if emb is None:
+                continue
+            vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+            if vec.shape != q.shape:
+                continue
+            v_norm = float(np.linalg.norm(vec))
+            if v_norm <= 0.0:
+                continue
+            sim = float(np.dot(q, vec / v_norm))
+            if math.isfinite(sim):
+                scored.append((nid, sim))
+        scored.sort(key=lambda item: (-item[1], item[0]))
+        return scored[: max(1, int(top_k))]
+
     def dense_hits(
         self,
         query_embedding: np.ndarray,
         top_k: int = 10,
+        *,
+        allowed_ids: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """Corpus-wide FAISS, no basin filter — the hybrid semantic arm."""
-        if self._index is None:
-            return []
+        """Corpus-wide FAISS (or filtered subset) — the hybrid semantic arm."""
+        if allowed_ids is not None:
+            if not allowed_ids:
+                return []
+            if len(allowed_ids) <= 2048 or self._index is None:
+                raw_pairs = self._exact_filtered_hits(query_embedding, allowed_ids, top_k)
+            else:
+                oversample = min(self._index.ntotal, max(int(top_k) * 8, 512))
+                raw_pairs = [
+                    (nid, sim)
+                    for nid, sim in self._faiss_hits(query_embedding, oversample)
+                    if nid in allowed_ids
+                ][:top_k]
+                if len(raw_pairs) < top_k:
+                    raw_pairs = self._exact_filtered_hits(query_embedding, allowed_ids, top_k)
+        else:
+            if self._index is None:
+                return []
+            raw_pairs = self._faiss_hits(query_embedding, top_k)
+
         results = []
-        for nid, sim in self._faiss_hits(query_embedding, top_k):
+        for nid, sim in raw_pairs:
             data = self.engine.graph.nodes[nid]
             results.append({
                 "id": nid,

@@ -8,7 +8,7 @@ import threading
 
 import numpy as np
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 from .model_revisions import default_huggingface_revision, resolve_huggingface_revision
 from .contracts import RankingMode, SearchType
 from .logging_config import setup_logging
@@ -25,10 +25,10 @@ from .indexer.ingestor import (
     BasinIngestor,
 )
 from .indexer.summarizer import BasinSummarizer
-from .indexer.bm25 import BM25Index, current_stemmer_version
+from .indexer.bm25 import BM25Index, bm25_node_text, current_stemmer_version
 from .retriever.base import BasinRAGRetriever
-from .retriever.fusion import index_is_flat
-from .retriever.briefing import BriefingPacket
+from .retriever.fusion import DOC_AGG_DEFAULT_ALPHA, index_is_flat
+from .retriever.briefing import BriefingPacket, compact_code_signature
 from .retriever.prompts import QUERY_PROMPT, build_rag_prompts
 
 
@@ -59,6 +59,8 @@ class BasinRAGConfig:
     ranking_mode: RankingMode = "hybrid_rrf"
     expand_graph: bool = False
     topo_channel_beta: float = 0.15
+    use_diff_prf: bool = False
+    doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA
     enable_background_l3: bool = False
     allow_remote_l3_egress: bool = False
 
@@ -99,6 +101,8 @@ class BasinRAGConfig:
             "ranking_mode": os.getenv("BASINRAG_RANKING_MODE"),
             "expand_graph": os.getenv("BASINRAG_EXPAND_GRAPH"),
             "topo_channel_beta": os.getenv("BASINRAG_TOPO_CHANNEL_BETA"),
+            "use_diff_prf": os.getenv("BASINRAG_USE_DIFF_PRF"),
+            "doc_agg_alpha": os.getenv("BASINRAG_DOC_AGG_ALPHA"),
             "enable_background_l3": os.getenv("BASINRAG_ENABLE_BACKGROUND_L3"),
             "allow_remote_l3_egress": os.getenv("BASINRAG_ALLOW_REMOTE_L3_EGRESS"),
             "query_prompt": os.getenv("BASINRAG_QUERY_PROMPT"),
@@ -118,7 +122,7 @@ class BasinRAGConfig:
             if value not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
                 raise ValueError("BASINRAG_USE_RERANK must be a boolean value")
             values["use_rerank"] = value in {"1", "true", "yes", "on"}
-        for key in ("enable_background_l3", "allow_remote_l3_egress", "bm25_stemming", "expand_graph"):
+        for key in ("enable_background_l3", "allow_remote_l3_egress", "bm25_stemming", "expand_graph", "use_diff_prf"):
             if key in values:
                 value = values[key].strip().lower()
                 if value not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
@@ -126,6 +130,8 @@ class BasinRAGConfig:
                 values[key] = value in {"1", "true", "yes", "on"}
         if "topo_channel_beta" in values:
             values["topo_channel_beta"] = float(values["topo_channel_beta"])
+        if "doc_agg_alpha" in values:
+            values["doc_agg_alpha"] = float(values["doc_agg_alpha"])
         values.update(overrides)
         return cls(**values)
 
@@ -176,6 +182,8 @@ class BasinRAGConfig:
             )
         if not 0.0 <= float(self.topo_channel_beta) <= 0.3:
             raise ValueError("topo_channel_beta must be in [0, 0.3]")
+        if not 0.0 < float(self.doc_agg_alpha) <= 1.0:
+            raise ValueError("doc_agg_alpha must be in (0, 1]")
         if self.allow_remote_l3_egress and not self.enable_background_l3:
             raise ValueError("allow_remote_l3_egress requires enable_background_l3=True")
 
@@ -429,7 +437,7 @@ class BasinRAG:
     def _attach_bm25(self, engine=None) -> None:
         engine = engine or self.engine
         ids = list(engine.graph.nodes)
-        texts = [engine.graph.nodes[n].get("text", "") for n in ids]
+        texts = [bm25_node_text(engine.graph.nodes[n]) for n in ids]
         index = BM25Index(stemming=self.config.bm25_stemming)
         index.build(ids, texts)
         engine.bm25 = index
@@ -1010,10 +1018,19 @@ class BasinRAG:
         return self._inference_semaphore
 
     def query(
-        self, question: str, search_type: Optional[SearchType] = None, top_k: Optional[int] = None
+        self,
+        question: str,
+        search_type: Optional[SearchType] = None,
+        top_k: Optional[int] = None,
+        *,
+        filters: Optional[Mapping[str, Any]] = None,
     ) -> list:
         retriever, engine = self._capture_retriever()
-        packet = retriever.brief(question, search_type=search_type, top_k=top_k)
+        packet = (
+            retriever.brief(question, search_type=search_type, top_k=top_k, filters=filters)
+            if filters is not None
+            else retriever.brief(question, search_type=search_type, top_k=top_k)
+        )
         from langchain_core.documents import Document
         docs = []
         for i, text in enumerate(packet.texts_for_rerank()[: (top_k or retriever.top_k)]):
@@ -1033,22 +1050,47 @@ class BasinRAG:
         return docs
 
     async def aquery(
-        self, question: str, search_type: Optional[SearchType] = None, top_k: Optional[int] = None
+        self,
+        question: str,
+        search_type: Optional[SearchType] = None,
+        top_k: Optional[int] = None,
+        *,
+        filters: Optional[Mapping[str, Any]] = None,
     ) -> list:
         async with self._get_semaphore():
+            if filters is not None:
+                return await asyncio.to_thread(
+                    self.query, question, search_type, top_k, filters=filters
+                )
             return await asyncio.to_thread(self.query, question, search_type, top_k)
 
     def brief(
-        self, question: str, search_type: Optional[SearchType] = None, top_k: Optional[int] = None
+        self,
+        question: str,
+        search_type: Optional[SearchType] = None,
+        top_k: Optional[int] = None,
+        *,
+        filters: Optional[Mapping[str, Any]] = None,
     ) -> BriefingPacket:
         retriever, _engine = self._capture_retriever()
+        if filters is not None:
+            return retriever.brief(question, search_type=search_type, top_k=top_k, filters=filters)
         return retriever.brief(question, search_type=search_type, top_k=top_k)
 
     async def abrief(
-        self, question: str, search_type: Optional[SearchType] = None, top_k: Optional[int] = None
+        self,
+        question: str,
+        search_type: Optional[SearchType] = None,
+        top_k: Optional[int] = None,
+        *,
+        filters: Optional[Mapping[str, Any]] = None,
     ) -> BriefingPacket:
         retriever, _engine = self._capture_retriever()
         async with self._get_semaphore():
+            if filters is not None:
+                return await asyncio.to_thread(
+                    retriever.brief, question, search_type, top_k, filters=filters
+                )
             return await asyncio.to_thread(retriever.brief, question, search_type, top_k)
 
     def _ensure_retriever(
@@ -1066,6 +1108,8 @@ class BasinRAG:
                 ranking_mode=self.config.ranking_mode,
                 expand_graph=self.config.expand_graph,
                 topo_channel_beta=self.config.topo_channel_beta,
+                use_diff_prf=self.config.use_diff_prf,
+                doc_agg_alpha=self.config.doc_agg_alpha,
             )
         if search_type is not None or top_k is not None:
             self.retriever.configure(
@@ -1106,8 +1150,14 @@ class BasinRAG:
         system_prompt: Optional[str] = None,
         search_type: Optional[SearchType] = None,
         top_k: Optional[int] = None,
+        *,
+        filters: Optional[Mapping[str, Any]] = None,
     ):
-        packet = await self.abrief(question, search_type=search_type, top_k=top_k)
+        packet = (
+            await self.abrief(question, search_type=search_type, top_k=top_k, filters=filters)
+            if filters is not None
+            else await self.abrief(question, search_type=search_type, top_k=top_k)
+        )
         async for token in self.answer_stream(packet, question, system_prompt):
             yield token
 
@@ -1186,15 +1236,29 @@ class BasinRAG:
                     remaining -= cost
                     section_started = True
                     continue
-                # Try fitting a truncated hub/neighbor when no section item fit yet
+                # Try compacting code neighbors or truncating only when the section has no items yet
                 avail_for_item = remaining - overhead
-                if avail_for_item >= 16:
+                if label == "Neighbors":
+                    prefix = f"[ref:{ref_id}] " if ref_id else ""
+                    body = item[len(prefix):] if prefix and item.startswith(prefix) else item
+                    sig = compact_code_signature(body)
+                    if sig:
+                        sig_entry = f"{prefix}{sig}" if prefix else sig
+                        sig_cost = llm.count_tokens(sig_entry) + overhead
+                        if sig_cost <= remaining:
+                            selected[label].append((ref_id, sig_entry))
+                            remaining -= sig_cost
+                            section_started = True
+                            continue
+                if not section_started and avail_for_item >= 16:
                     trimmed = truncate_to_token_budget(item, avail_for_item, llm.count_tokens)
                     if trimmed.strip():
                         selected[label].append((ref_id, trimmed))
                         remaining -= (llm.count_tokens(trimmed) + overhead)
                         section_started = True
-                break
+                if remaining < 16 or label == "Hubs":
+                    break
+                continue
 
         # Pass 2: verify exact serialized prompt cost and trim tail if separator jitter exceeded budget
         sys_prompt, user_prompt = prompts()

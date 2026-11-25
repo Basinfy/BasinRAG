@@ -2,14 +2,59 @@
 from __future__ import annotations
 
 import ast
+import textwrap
 from typing import Any, Dict, List, Sequence, Tuple
+
+
+_COMMON_BUILTINS = frozenset({
+    "len", "str", "int", "float", "bool", "dict", "list", "set", "tuple",
+    "isinstance", "issubclass", "super", "print", "range", "enumerate",
+    "zip", "min", "max", "sum", "any", "all", "sorted", "reversed",
+    "getattr", "setattr", "hasattr", "delattr", "open", "type", "object",
+    "repr", "format", "id", "hash", "iter", "next", "map", "filter",
+    "abs", "round", "bytes", "bytearray", "ValueError", "TypeError",
+    "KeyError", "RuntimeError", "AttributeError", "IndexError",
+    "NotImplementedError", "Exception",
+})
+
+
+def _node_start_line(node: ast.AST) -> int:
+    lineno = int(getattr(node, "lineno", 1))
+    decorators = getattr(node, "decorator_list", None) or []
+    dec_lines = [
+        int(getattr(d, "lineno", lineno))
+        for d in decorators
+        if getattr(d, "lineno", None) is not None
+    ]
+    return min([lineno, *dec_lines])
+
+
+def _extract_call_names(node: ast.AST, max_calls: int = 32) -> List[str]:
+    calls: List[str] = []
+    seen: set[str] = set()
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Call):
+            continue
+        func = child.func
+        name = ""
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute):
+            name = func.attr
+        if not name or len(name) < 2 or name in _COMMON_BUILTINS or name in seen:
+            continue
+        seen.add(name)
+        calls.append(name)
+        if len(calls) >= max_calls:
+            break
+    return calls
 
 
 def _span_text(source: str, node: ast.AST) -> str:
     lines = source.splitlines()
-    start = max(0, int(getattr(node, "lineno", 1)) - 1)
+    start = max(0, _node_start_line(node) - 1)
     end = int(getattr(node, "end_lineno", start + 1) or (start + 1))
-    return "\n".join(lines[start:end]).strip()
+    return textwrap.dedent("\n".join(lines[start:end])).strip()
 
 
 def _emit_large_aware_unit(
@@ -21,11 +66,13 @@ def _emit_large_aware_unit(
     start_line: int,
     end_line: int,
     parent_symbol: str,
+    calls: Sequence[str] = (),
     max_chars: int = 2400,
 ) -> None:
     text = text.strip()
     if not text:
         return
+    calls_list = list(calls)
     if len(text) <= max_chars:
         units.append({
             "text": text,
@@ -34,6 +81,7 @@ def _emit_large_aware_unit(
             "start_line": start_line,
             "end_line": end_line,
             "parent_symbol": parent_symbol,
+            "calls": calls_list,
             "chunk_index": len(units),
         })
         return
@@ -53,6 +101,7 @@ def _emit_large_aware_unit(
                 "start_line": chunk_start,
                 "end_line": max(chunk_start, part_end),
                 "parent_symbol": parent_symbol if part == 0 else symbol,
+                "calls": calls_list if part == 0 else [],
                 "chunk_index": len(units),
             })
             part += 1
@@ -70,6 +119,7 @@ def _emit_large_aware_unit(
             "start_line": chunk_start,
             "end_line": max(chunk_start, end_line),
             "parent_symbol": parent_symbol if part == 0 else symbol,
+            "calls": calls_list if part == 0 else [],
             "chunk_index": len(units),
         })
 
@@ -143,9 +193,10 @@ def extract_python_symbols(rel_path: str, source: str, max_chars: int = 2400) ->
                     text=text,
                     symbol=qual,
                     kind="function",
-                    start_line=int(node.lineno),
+                    start_line=_node_start_line(node),
                     end_line=int(getattr(node, "end_lineno", node.lineno) or node.lineno),
                     parent_symbol=parent_symbol,
+                    calls=_extract_call_names(node),
                     max_chars=max_chars,
                 )
             elif isinstance(node, ast.ClassDef):
@@ -154,16 +205,17 @@ def extract_python_symbols(rel_path: str, source: str, max_chars: int = 2400) ->
                     pending_module_nodes = []
                 name = node.name
                 qual = f"{parent_symbol}.{name}" if parent_symbol else f"{rel_path}::{name}"
-                # Class header + docstring / attributes before nested defs
+                class_start = _node_start_line(node)
+                # Class header + decorators + docstring / attributes before nested defs (and their decorators)
                 nested = [
                     n for n in node.body
                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
                 ]
                 if nested:
-                    header_end = min(int(getattr(n, "lineno", node.lineno)) for n in nested) - 1
+                    header_end = min(_node_start_line(n) for n in nested) - 1
                 else:
-                    header_end = int(getattr(node, "end_lineno", node.lineno) or node.lineno)
-                header = "\n".join(lines[int(node.lineno) - 1 : max(int(node.lineno), header_end)]).strip()
+                    header_end = int(getattr(node, "end_lineno", class_start) or class_start)
+                header = "\n".join(lines[class_start - 1 : max(class_start, header_end)]).strip()
                 if not header:
                     header = f"class {name}:"
                 _emit_large_aware_unit(
@@ -171,9 +223,10 @@ def extract_python_symbols(rel_path: str, source: str, max_chars: int = 2400) ->
                     text=header,
                     symbol=qual,
                     kind="class",
-                    start_line=int(node.lineno),
-                    end_line=max(int(node.lineno), header_end),
+                    start_line=class_start,
+                    end_line=max(class_start, header_end),
                     parent_symbol=parent_symbol,
+                    calls=_extract_call_names(node),
                     max_chars=max_chars,
                 )
                 walk(list(node.body), qual, is_top_level=False)
@@ -226,16 +279,28 @@ def collect_import_targets(source: str, rel_path: str = "") -> List[str]:
     return targets
 
 
+def _short_symbol_name(symbol: str) -> str:
+    if not symbol or "#part" in symbol:
+        return ""
+    tail = symbol.split("::")[-1].split(".")[-1].strip()
+    if not tail or (tail.startswith("__") and tail.endswith("__")):
+        return ""
+    return tail
+
+
 def resolve_structural_links(
     nodes: List[Dict[str, Any]],
 ) -> List[Tuple[str, str, str]]:
     """Build (parent_id, child_id, edge_type) from symbol metadata.
 
     Edge types: ``contains`` (parent_symbol → child), ``import`` (module →
-    imported module preamble when present).
+    imported module preamble when present), ``calls`` (caller → callee def).
     """
     by_symbol: Dict[str, str] = {}
     by_module_prefix: Dict[str, str] = {}
+    by_short_name: Dict[str, List[Tuple[str, str, str]]] = {}
+    module_imports_by_source: Dict[str, set[str]] = {}
+
     for node in nodes:
         nid = str(node["id"])
         meta = node.get("metadata") or {}
@@ -243,15 +308,25 @@ def resolve_structural_links(
         if symbol:
             by_symbol[symbol] = nid
         kind = str(meta.get("kind") or "")
-        source = str(node.get("source") or meta.get("file_path") or "")
+        source = str(node.get("source") or meta.get("file_path") or "").replace("\\", "/")
+        mod_key = source.rsplit(".", 1)[0].replace("/", ".") if source else ""
         if kind == "module" and source:
-            by_module_prefix[source.replace("\\", "/").rsplit(".", 1)[0].replace("/", ".")] = nid
+            by_module_prefix[mod_key] = nid
             by_module_prefix[source] = nid
+            imports = {str(t) for t in (meta.get("imports") or []) if t}
+            if imports:
+                module_imports_by_source.setdefault(source, set()).update(imports)
+        elif kind in ("function", "class"):
+            short = _short_symbol_name(symbol)
+            if short:
+                by_short_name.setdefault(short, []).append((nid, source, mod_key))
 
     edges: List[Tuple[str, str, str]] = []
+    seen_calls: set[Tuple[str, str]] = set()
     for node in nodes:
         child = str(node["id"])
         meta = node.get("metadata") or {}
+        source = str(node.get("source") or meta.get("file_path") or "").replace("\\", "/")
         parent_sym = str(meta.get("parent_symbol") or "")
         if parent_sym and parent_sym in by_symbol:
             edges.append((by_symbol[parent_sym], child, "contains"))
@@ -261,4 +336,25 @@ def resolve_structural_links(
             parent = by_module_prefix.get(key) or by_module_prefix.get(key.replace(".", "/") + ".py")
             if parent and parent != child:
                 edges.append((parent, child, "import"))
+
+        caller_imports = module_imports_by_source.get(source, set())
+        for callee in meta.get("calls") or []:
+            targets = by_short_name.get(str(callee), [])
+            if not targets:
+                continue
+            preferred = [
+                t_nid
+                for t_nid, t_src, t_mod in targets
+                if t_nid != child
+                and (
+                    (source and t_src == source)
+                    or (t_mod and any(imp == t_mod or t_mod.startswith(imp + ".") or imp.startswith(t_mod + ".") for imp in caller_imports))
+                )
+            ]
+            chosen = preferred[:3] if preferred else ([t_nid for t_nid, _, _ in targets if t_nid != child] if len(targets) <= 3 else [])
+            for t_nid in chosen:
+                pair = (child, t_nid)
+                if pair not in seen_calls:
+                    seen_calls.add(pair)
+                    edges.append((child, t_nid, "calls"))
     return edges

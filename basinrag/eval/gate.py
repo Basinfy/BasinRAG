@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .metrics import ndcg_at_k, mrr_at_k, hit_rate_at_k
-from ..retriever.fusion import index_is_flat
+from ..retriever.fusion import DOC_AGG_DEFAULT_ALPHA, index_is_flat
 from ..retriever.hybrid_search import HybridSearch
 from ..retriever.prompts import QUERY_PROMPT as _SHARED_QUERY_PROMPT
 
@@ -271,7 +271,15 @@ def _ndcg(block: Dict[str, Dict[str, float]], system: str) -> Optional[float]:
 
 
 class GateSearcher:
-    def __init__(self, rag, reranker=None, query_prompt: str = QUERY_PROMPT):
+    def __init__(
+        self,
+        rag,
+        reranker=None,
+        query_prompt: str = QUERY_PROMPT,
+        *,
+        use_diff_prf: bool = False,
+        doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA,
+    ):
         rag._ensure_retriever(search_type="hybrid", top_k=50)
         self.rag = rag
         self.engine = rag.engine
@@ -281,6 +289,8 @@ class GateSearcher:
         self.bm25 = rag.engine.bm25
         self.reranker = reranker
         self.query_prompt = query_prompt
+        self.use_diff_prf = bool(use_diff_prf)
+        self.doc_agg_alpha = float(doc_agg_alpha)
         self._q_cache: Dict[str, Any] = {}
 
     def encode(self, query: str):
@@ -320,17 +330,24 @@ class GateSearcher:
                         })
         else:
             # Gate protocol: hop missing=penalty; no graph expand (avoids kNN leakage on flat SciFact).
+            search_kwargs: Dict[str, Any] = {
+                "top_k": top_k,
+                "candidate_k": candidate_k,
+                "use_hop_prior": use_hop,
+                "use_confidence_gate": False,
+                "hop_missing": "penalty",
+                "expand_graph": False,
+                "use_topo_channel": use_topo_rrf,
+                "topo_channel_beta": 0.15,
+            }
+            if self.use_diff_prf:
+                search_kwargs["use_diff_prf"] = True
+            if self.doc_agg_alpha != DOC_AGG_DEFAULT_ALPHA:
+                search_kwargs["doc_agg_alpha"] = self.doc_agg_alpha
             hits = self.hybrid.search_nodes(
                 query,
                 emb,
-                top_k=top_k,
-                candidate_k=candidate_k,
-                use_hop_prior=use_hop,
-                use_confidence_gate=False,
-                hop_missing="penalty",
-                expand_graph=False,
-                use_topo_channel=use_topo_rrf,
-                topo_channel_beta=0.15,
+                **search_kwargs,
             )
 
         if use_rerank and self.reranker and hits and not index_is_flat(self.engine):

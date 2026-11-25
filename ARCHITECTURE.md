@@ -54,11 +54,11 @@ Profundidade topológica $h(v)$ relativa ao atrator. Em corpora **flat** (1 doc 
 
 ## 3. Pipeline de indexação
 
-* **Split:** padrão **512** caracteres / overlap **128** (não 1000/100). IDs SHA-256.  
-* **Esparso:** BM25 CSR ($k_1=1.2$, $b=0.75$), vocabulário bilíngue.  
-* **Denso:** `BAAI/bge-base-en-v1.5` (768d, L2), FAISS FlatIP se $N \le 20000$, senão HNSW (`efSearch=256`).  
-* **Níveis de contexto:** L0 texto; L1 keywords; L2 sentenças; L3 resumos opcionais (LLM em background).  
-* **Persistência:** `storage_dir/builds/<build_id>/` + ponteiro atômico `current.json`.
+* **Split:** padrão **512** caracteres / overlap **128** para documentos curtos e folhas sentence-window (**256 / 32**) para long-doc; ingestão AST Python (`code_ast.py`) extrai símbolos, blocos intersticiais do módulo e arestas `contains`/`import`. IDs SHA-256.  
+* **Esparso:** BM25 vetorizado em CSR NumPy ($k_1=1.2$, $b=0.75$), tokenização multilíngue + subtokens simétricos de código (`camelCase`/`snake_case`) e detecção de idioma com fallback para `corpus_lang`.  
+* **Denso:** `BAAI/bge-base-en-v1.5` (768d, L2), FAISS `FlatIP` se $N \le 2048$, senão HNSW (`efSearch=256`).  
+* **Níveis de contexto:** L0 texto; L1 keywords; L2 sentenças; L3 resumos opcionais (LLM em background com timeout configurável via `BASINRAG_LLM_TIMEOUT`).  
+* **Persistência:** `storage_dir/builds/<build_id>/` + ponteiro atômico `current.json`; stores SQLite (`DiskKVStore`) com paginação determinística via keyset.
 
 ## 4. Pipeline de recuperação
 
@@ -79,9 +79,10 @@ graph TD
 
 **Opt-in (`experimental_topology`):** hop prior (`missing=neutral` no produto experimental; `penalty` só no gate) e DRF entram no ranking. Avaliar por ablação.
 
-- **Router:** regex + centroides → `global` / `hybrid` / `local`.
+- **Router:** regex + centroides → `global` / `hybrid` / `local` (instanciado preguiçosamente apenas quando `search_type="auto"`).
+- **Expansão & Hubs:** guarda hub-skip (`max(50, p99)` + limite $\lfloor\sqrt{N}\rfloor$) em `_expand_graph_candidates` e Hub-Penalized Flux em busca local / canal topológico.
 - **Cross-encoder:** desligado por padrão. Se `use_rerank=True`, `BAAI/bge-reranker-v2-m3` só em índices fatiados.
-- **Briefing:** hubs, vizinhos, metadados de bacia — entrada para o LLM, não métrica MTEB.
+- **Briefing:** hubs (corte e re-ranking antes da hidratação sem duplicar trechos pai nos vizinhos), interleaving ponderado por massa de bacia, packing submodular (`SubmodularBudgetPacker`) e alocação medida em duas passagens (`BriefingPacket.as_context` / `_budgeted_rag_prompts_with_refs`).
 
 ## 5. Sumarização L3 em background
 

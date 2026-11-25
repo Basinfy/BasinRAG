@@ -137,7 +137,9 @@ Não há prefixo `/v2`. Detalhes: [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
 | `BASINRAG_LLM_PROVIDER` | `ollama` | Chat / L3 |
 | `BASINRAG_LLM_MODEL` | `qwen2.5` | Modelo de chat |
 | `BASINRAG_SEARCH_TYPE` | `auto` | `auto`, `hybrid`, `local`, `global` |
-| `BASINRAG_RANKING_MODE` | `hybrid_rrf` | `experimental_topology` é opt-in |
+| `BASINRAG_RANKING_MODE` | `hybrid_rrf` | `experimental_topology` / `hybrid_topo_rrf` são opt-in |
+| `BASINRAG_EXPAND_GRAPH` | `false` | Expande grafo sem hop/DRF (no-op em flat) |
+| `BASINRAG_TOPO_CHANNEL_BETA` | `0.15` | Peso do 3º canal em `hybrid_topo_rrf` |
 | `BASINRAG_USE_RERANK` | `false` | Cross-encoder opt-in; índices flat ignoram |
 | `BASINRAG_API_KEY` | não definido | Obrigatório ao iniciar a API, salvo opt-in local explícito |
 | `BASINRAG_CORS_ORIGINS` | origens localhost | Origens separadas por vírgula; wildcard é rejeitado em produção |
@@ -147,6 +149,7 @@ Não há prefixo `/v2`. Detalhes: [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
 | `BASINRAG_BM25_STEMMING` | `false` | Stemming BM25 opcional |
 | `BASINRAG_CONTEXT_WINDOW_TOKENS` | `8192` | Janela de contexto do chat |
 | `BASINRAG_GENERATION_RESERVE_TOKENS` | `1024` | Reserva para geração |
+| `BASINRAG_LLM_TIMEOUT` | não definido | Timeout opcional (segundos) para clientes Ollama / OpenAI |
 | `BASINRAG_CHUNK_SIZE` | `512` caracteres | Tamanho do chunk legado |
 | `BASINRAG_CHUNK_OVERLAP` | `128` caracteres | Overlap legado |
 | `BASINRAG_CHUNK_SIZE_TOKENS` | não definido | Limite opcional de tokens do encoder |

@@ -12,18 +12,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Authentication uses `Authorization: Bearer`, and query output is structured. Public routes are unversioned (`/livez`, `/readyz`, `/query`, `/chat`).
 
 ### Security and persistence
-- Require API keys except explicitly opted-in local development on loopback; validate WebSocket Origin and bound message size, time, connections, and concurrent generations.
-- Publish snapshots only after manifest, checksum, graph, vector, BM25, and SQLite validation. Keep the active engine on failed reads/builds.
+- Require API keys except explicitly opted-in local development on loopback; validate WebSocket Origin and bound message size, time, connections, and concurrent generations. Use trusted-proxy-resolved client IPs (`_rate_client_ip` / `_http_rate_address`), Python 3.10-compatible WebSocket generation timeouts (`asyncio.wait_for`), sanitized public `/readyz` errors, and citation gating synchronized with `_budgeted_rag_prompts_with_refs()`.
+- Publish snapshots only after manifest, checksum, graph, vector, BM25, and SQLite validation; eliminate duplicate archive/checksum reads in `load_topology()`, switch `DiskKVStore` iterators (`iter_keys`, `iter_items`, `iter_values`) to deterministic keyset pagination, allow `backup_to()` on read-only stores, and close SQLite connections explicitly in `BasinSummarizer`.
+- Remove `trust_remote_code=True` fallback from `qasper_evidence` in favor of checksum-verified `_load_official_qasper_v03()` and add explicit network timeouts to `eval/beir.py` and `eval/datasets.py`.
 - Make L3 opt-in; remote excerpt egress requires a second explicit opt-in and LLM summaries live in a separate sidecar.
 
 ### Retrieval and evaluation
-- Keep `hybrid_rrf` as default; hop/DRF ranking remains experimental. Bacias still partition the index and the default briefing hydrates rho-tree siblings after RRF seeds. Flat 1:1 basins add no extra context. Gate decisions require complete, provenance-compatible SciFact and QASPER runs; partial MTEB runs do not publish official means.
+- Keep `hybrid_rrf` as default and preserve compatibility with opt-in `hybrid_topo_rrf` without eager encoder loading; hop/DRF ranking remains `experimental_topology`. Bacias still partition the index and the default briefing hydrates rho-tree siblings after RRF seeds. Flat 1:1 basins add no extra context. Gate decisions require complete, provenance-compatible SciFact and QASPER runs; partial MTEB runs do not publish official means.
+- Port BasinMind retrieval & briefing improvements while preserving SciFact flat invariance (`HNSW_THRESHOLD = 2048`):
+  - Symmetrical `camelCase` / `PascalCase` / `snake_case` code tokenization (`basinrag.core.ids.tokenize`, `extract_code_identifiers`, `extract_dotted_paths`) preserving biomedical hyphenated tokens and CJK segmentation.
+  - Vectorized NumPy CSR BM25 index (`_compile_csr` in `basinrag/indexer/bm25.py`), script/indicator-aware `detect_language()`, and short-query stemming fallback to `corpus_lang`.
+  - Hub-skip expansion guard (`max(50, p99)` degree cutoff + $\lfloor\sqrt{N}\rfloor$ branching cap) and Hub-Penalized Flux (`compute_hub_threshold`, `compute_hub_penalized_flux`), excluding `virtual-edge` shortcuts from geodesic hop counts.
+  - Multi-chunk per-document preservation when `document_pool=False`, deterministic document tie-breaking in `diversify_by_document()`, lazy `IntelligentQueryRouter` instantiation (`strategy == "auto"`), thread-safe `(encoder_revision, query_prompt, text)` query cache isolation, and non-duplicated neighbor parent-span hydration.
+  - Two-pass measured token budgeting (`BriefingPacket.as_context()`, `truncate_to_token_budget()`, `BasinRAG._budgeted_rag_prompts_with_refs()`), `SubmodularBudgetPacker`, and mass-weighted basin interleaving (`interleave_by_mass()`).
+- Code & long-document indexing improvements: interstitial/trailing top-level blocks and relative imports in `code_ast.py`, full-graph `_link_structural_edges()` rebuild in `merge_graph()`, `chunk_size_tokens` / `max_content_tokens` enforcement on long documents, and `page` metadata preservation across long PDFs (`ingestor.py`).
+- Eval hardening: exact fractional recall in `compare_graphrag.py` and `swebench.py`, lazy `spacy` import in `graphrag_baseline.py`, CLI revision flags in `failure_audit.py`, and accurate `m3`/`large`/`base` `embed_dim` reporting in `mteb_wrapper.py`.
 - Existing benchmark artifacts and papers are historical records, not current release claims. This changelog does not approve quantitative claims.
 - Dense-led RRF: BM25 votes only inside the dense/expanded pool; `HYBRID_ALPHA` 0.15 on flat indexes. Chunked long-doc indexes use sentence-window leaves (~1–2 sentences), `LONGDOC_HYBRID_ALPHA` 0.40, `max(200, top_k*10)` candidates, RM3-style lexical expansion without an LLM, document round-robin, BM25@10 membership, and a quota of 2 BM25-only papers spliced at rank 3. Cross-encoder rerank is opt-in (`use_rerank` / `BASINRAG_USE_RERANK`); when enabled it runs after that pool on chunked indexes only. SciFact stays on the flat path without CE. The MTEB wrapper writes snapshot metadata v3 and does not pass MTEB `top_k=1000` into `configure()`.
 - SciFact MTEB on `c1da17e` (`results/runs/mteb-20260913-173459`, no rerank, `BAAI/bge-base-en-v1.5`): nDCG@10 0.74389. Single-task measurement only; not a five-task or twelve-task release mean.
 
-### Documentation
+### Documentation & Tooling
 - Ranking and eval contracts live in `docs/RANKING.md` and `docs/EVAL.md`. Public docs no longer treat hop/CE as production defaults. Unused marketing JPEGs and the petroleum-basin placeholder page were removed.
+- Added `pythonpath = ["."]` to `pyproject.toml`, normalized LF line endings via `.gitattributes`, stripped UTF-8 BOM from `logging_config.py`, and enabled `push`/`pull_request` triggers in `.github/workflows/ci.yml`.
 
 ## [1.0.4] - 2026-09-09
 

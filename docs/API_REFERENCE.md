@@ -12,8 +12,8 @@ BasinRAG combina BM25 e FAISS por RRF no modo padrão `hybrid_rrf`. Em índices 
 - **`sync(path)`** — sincroniza um arquivo ou diretório: substitui os chunks das fontes alteradas e remove, dentro do escopo sincronizado, fontes suportadas que desapareceram. Retorna a quantidade de chunks ingeridos na operação.
 - **`reindex(path)`** — constrói um índice novo apenas com o conteúdo de `path`; retorna a quantidade de chunks ingeridos.
 - **`query(question, search_type=None, top_k=None)`** — retorna `langchain_core.documents.Document`. Os overrides valem somente para aquela chamada.
-- **`brief(question, search_type=None, top_k=None)`** — retorna um `BriefingPacket` com sementes recuperadas, contexto e `node_ids`.
-- **`chat(question)`** — gera uma resposta em streaming com o LLM configurado. O limiar `min_confidence` pode levar à abstenção; o valor de confiança atual é uma heurística de similaridade e não uma probabilidade calibrada.
+- **`brief(question, search_type=None, top_k=None)`** — retorna um `BriefingPacket` com sementes recuperadas, contexto e `node_ids`; `packet.as_context(max_tokens=...)` aplica alocação em duas passagens com truncamento medido.
+- **`chat(question)`** — gera uma resposta em streaming com o LLM configurado usando `_budgeted_rag_prompts_with_refs()` para respeitar `context_window_tokens - generation_reserve_tokens` e sincronizar referências citáveis. O limiar `min_confidence` pode levar à abstenção; o valor de confiança atual é uma heurística de similaridade e não uma probabilidade calibrada.
 
 `search_type` aceita `auto`, `hybrid`, `local` ou `global`. Prefira `hybrid` para a referência BM25 + FAISS. A expansão local pode adicionar contexto ao briefing sem alterar a ordem das sementes no modo padrão.
 
@@ -27,7 +27,9 @@ BasinRAG combina BM25 e FAISS por RRF no modo padrão `hybrid_rrf`. Em índices 
 | `encoder_model` | `str` | `"BAAI/bge-base-en-v1.5"` | Encoder denso. Trocar o encoder exige `reindex`. |
 | `reranker_model` | `str` | `"BAAI/bge-reranker-v2-m3"` | Cross-encoder usado quando o reranking está habilitado. |
 | `search_type` | `str` | `"auto"` | Busca padrão: `auto`, `hybrid`, `local` ou `global`. |
-| `ranking_mode` | `str` | `"hybrid_rrf"` | `hybrid_rrf` é produção; `experimental_topology` é opt-in e requer avaliação por ablação. |
+| `ranking_mode` | `str` | `"hybrid_rrf"` | `hybrid_rrf` é produção; `experimental_topology` e `hybrid_topo_rrf` são opt-in e requerem ablação. |
+| `expand_graph` | `bool` | `False` | Expande candidatos no grafo sem hop/DRF; no-op em flat. |
+| `topo_channel_beta` | `float` | `0.15` | Peso do 3º canal RRF quando `ranking_mode=hybrid_topo_rrf` (`[0, 0.3]`). |
 | `chunk_size` | `int` | `512` | Tamanho legado do splitter, em caracteres. |
 | `chunk_overlap` | `int` | `128` | Overlap legado do splitter, em caracteres. |
 | `chunk_size_tokens` | `int \| None` | `None` | Limite aditivo de tokens, limitado à capacidade do encoder. |
@@ -50,11 +52,13 @@ Ordem de precedência: **argumentos explícitos > variáveis do processo > `.env
 | `BASINRAG_STORAGE_DIR` | Diretório de armazenamento. |
 | `BASINRAG_ENCODER_MODEL`, `BASINRAG_RERANKER_MODEL` | Modelos de embedding e reranking. |
 | `BASINRAG_LLM_PROVIDER`, `BASINRAG_LLM_MODEL` | Provedor e modelo para chat/L3. |
-| `BASINRAG_SEARCH_TYPE`, `BASINRAG_RANKING_MODE` | Modo de busca e ranking. |
+| `BASINRAG_SEARCH_TYPE`, `BASINRAG_RANKING_MODE` | Modo de busca e ranking (`hybrid_rrf` / `experimental_topology` / `hybrid_topo_rrf`). |
+| `BASINRAG_EXPAND_GRAPH`, `BASINRAG_TOPO_CHANNEL_BETA` | Expand isolado; peso β do canal topológico. |
 | `BASINRAG_USE_RERANK`, `BASINRAG_MIN_CONFIDENCE` | Reranking e limiar de abstenção. |
 | `BASINRAG_CHUNK_SIZE`, `BASINRAG_CHUNK_OVERLAP` | Opções legadas de chunk em caracteres. |
 | `BASINRAG_CHUNK_SIZE_TOKENS`, `BASINRAG_CHUNK_OVERLAP_TOKENS` | Opções aditivas em tokens. |
 | `BASINRAG_EMBEDDING_BATCH_SIZE`, `BASINRAG_QUERY_PROMPT` | Lote de embedding e prefixo da consulta. |
+| `BASINRAG_LLM_TIMEOUT` | Timeout opcional (em segundos) para chamadas de geração Ollama / OpenAI. |
 | `BASINRAG_API_KEY` | Segredo da API. Necessário para clientes remotos e bind público. |
 | `BASINRAG_CORS_ORIGINS` | Lista separada por vírgula de origens permitidas. |
 | `BASINRAG_ENV`, `BASINRAG_ALLOW_KEYLESS_LOCAL` | Modo de execução e opt-in local sem chave. |

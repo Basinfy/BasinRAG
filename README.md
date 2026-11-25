@@ -105,9 +105,12 @@ There is no `/v2` prefix. Details: [API reference](docs/API_REFERENCE.md) and [d
 | `BASINRAG_RERANKER_MODEL` | `BAAI/bge-reranker-v2-m3` | Optional cross-encoder model. |
 | `BASINRAG_LLM_PROVIDER` | `ollama` | `ollama` or `openai`; chat/L3 only. |
 | `BASINRAG_LLM_MODEL` | `qwen2.5` | Chat/L3 model name. |
-| `BASINRAG_SEARCH_TYPE` | `auto` | Default retrieval mode. |
-| `BASINRAG_RANKING_MODE` | `hybrid_rrf` | `hybrid_rrf` or opt-in `experimental_topology`. |
+| `BASINRAG_SEARCH_TYPE` | `auto` | Default retrieval mode (`auto`, `hybrid`, `local`, `global`). |
+| `BASINRAG_RANKING_MODE` | `hybrid_rrf` | `hybrid_rrf` (default), `hybrid_topo_rrf`, or `experimental_topology` (opt-in). |
+| `BASINRAG_EXPAND_GRAPH` | `false` | Graph expansion without hop/DRF (no-op on flat indexes). |
+| `BASINRAG_TOPO_CHANNEL_BETA` | `0.15` | 3rd-channel weight when `ranking_mode=hybrid_topo_rrf` (`[0, 0.3]`). |
 | `BASINRAG_USE_RERANK` | `false` | Opt in to the cross-encoder after retrieval on chunked indexes. |
+| `BASINRAG_LLM_TIMEOUT` | unset | Optional request timeout (seconds) for Ollama / OpenAI clients. |
 | `BASINRAG_CHUNK_SIZE` | `512` | Legacy chunk size in characters. |
 | `BASINRAG_CHUNK_OVERLAP` | `128` | Legacy overlap in characters. |
 | `BASINRAG_CHUNK_SIZE_TOKENS` | unset | Optional token-based chunk limit, bounded by encoder capacity. |

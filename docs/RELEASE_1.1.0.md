@@ -43,23 +43,24 @@ Executado em Windows, Python 3.11:
 
 | Verificação | Resultado |
 | --- | --- |
-| Suíte completa | 359 testes passaram |
-| Cobertura global | 80,87% (limite 70%) |
-| API / persistência / gate | 95% / 87% / 100% (limites 85%) |
-| Ruff e Mypy | passaram; Mypy sem erros em 48 módulos |
-| Lockfile e build | `uv lock --check` e build wheel/sdist passaram |
-| Wheel e sdist | smoke de instalação em diretórios isolados passou; dependências já presentes no ambiente |
-| Auditoria de dependências | `pip-audit` sem vulnerabilidades conhecidas nas dependências pinadas |
+| Suíte completa (`pytest`) | 423 testes passaram |
+| Cobertura global | 80% (limite 70%) |
+| API / persistência / gate | 94% / 87% / 95% (limites 85%) |
+| Ruff e Mypy | passaram (`ruff check basinrag tests` limpo; Mypy sem erros em 51 módulos) |
+| CLI (`basinrag --help`) | passou sem instanciar encoders/modelos |
+| Lockfile e build | `uv lock --check` e build wheel/sdist verificados no preparo inicial |
+| Wheel e sdist | smoke de instalação verificado no preparo inicial |
+| Auditoria de dependências | `pip-audit` verificado no preparo inicial |
 | Docker | não verificado localmente: daemon indisponível; job de build permanece na CI |
 | Matriz de SO/Python | Windows 3.11 foi testado localmente; Python 3.10–3.12 e Docker dependem dos jobs da CI |
 
 Comandos centrais de validação:
 
 ```bash
-uv run ruff check .
-uv run mypy basinrag
-uv run python -m pytest --cov=basinrag --cov-report=term-missing --cov-fail-under=70 tests/
-uv build --no-progress
+ruff check basinrag tests
+mypy basinrag
+python -m pytest --cov=basinrag --cov-report=term-missing --cov-fail-under=70 tests/
+basinrag --help
 ```
 
 Os três avisos da suíte completa são de depreciação em dependências externas (`starlette`, `mteb`/SentenceTransformers e PyTorch); não causaram falhas.

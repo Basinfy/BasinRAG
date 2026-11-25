@@ -23,22 +23,31 @@ Flags aditivas:
 
 ## Dois caminhos de índice
 
-O retriever escolhe constantes a partir da geometria do índice (`index_is_flat`): um nó por documento versus folhas fatiadas.
+O retriever escolhe constantes a partir da geometria do índice (`index_is_flat`): um nó por documento versus folhas fatiadas. `hybrid_rrf` e `hybrid_topo_rrf` compartilham exatamente os mesmos artefatos de snapshot (compatibilidade intercambiável em `_validate_index_compatibility()`), mantendo `experimental_topology` isolado.
 
 | | Flat (SciFact) | Long-doc (QASPER / papers) |
 |---|---|---|
-| Unidade | 1 documento = 1 nó | Folhas sentence-window (~1–2 sentenças); overflow por caracteres |
+| Unidade | 1 documento = 1 nó | Folhas sentence-window (~1–2 sentenças); overflow por caracteres; PDF preserva `page` |
+| Léxico (BM25) | CSR vetorizado NumPy + `camelCase`/`snake_case` simétrico | CSR vetorizado + expansão léxica RM3 e `camelCase`/`snake_case` |
 | α RRF | `0.15` | `0.40` (congelado; grelha no QASPER val **não** é ciclo de GO — [EVAL.md](EVAL.md)) |
 | Pool | `max(50, top_k×5)` | `max(200, top_k×10)` |
 | BM25 no RRF | Só vota dentro do pool denso | União denso ∪ expansão RM3 ∪ BM25@10 no membership |
 | Rescue só-BM25 | Não | Até 2 papers, inserção na 3ª posição |
-| Cross-encoder | Sempre ignorado | Só se `use_rerank=True` |
-| Bacias no briefing | 1:1; não acrescentam contexto | Irmãos ρ hidratados após as sementes RRF |
-| `hybrid_topo_rrf` | Idêntico a `hybrid_rrf` | 3º canal no pool RRF |
+| Cross-encoder | Sempre ignorado | Só se `use_rerank=True` (sobre sementes, antes da hidratação) |
+| Bacias no briefing | 1:1; não acrescentam contexto | Irmãos ρ hidratados após as sementes + `interleave_by_mass` multi-bacia |
+| `hybrid_topo_rrf` | Idêntico a `hybrid_rrf` | 3º canal no pool RRF (`Hub-Penalized Flux`, sem atalho `virtual-edge` geodésico) |
 
-Ingestão de produto é **adaptativa** (`chunk_policy_version=2`): documentos curtos (`len <= 4000` caracteres) usam o splitter legado **512 / 128**; documentos longos usam as mesmas folhas sentence-window **256 / 32** que o gate QASPER (`split_document_chunks` / `split_sentence_leaves`). Reindex é obrigatório para fontes longas já indexadas na política v1.
+Em expansão de grafo (`expand_graph=True`), `_expand_graph_candidates` ignora nós de trânsito com grau ≥ `compute_hub_threshold()` (`max(50, p99)`) e limita a ramificação a $\lfloor\sqrt{N}\rfloor$. Quando `document_pool=False`, múltiplos chunks do mesmo documento são preservados via `diversify_by_document()` com desempate determinístico por `(score, doc_id)`.
 
-Código (SWE): `CodeRepoIngestor` usa símbolos AST (módulo/classe/função) e arestas `contains`/`import` além das sequenciais.
+Ingestão de produto é **adaptativa** (`chunk_policy_version=2`): documentos curtos (`len <= 4000` caracteres) usam o splitter legado **512 / 128**; documentos longos usam as mesmas folhas sentence-window **256 / 32** que o gate QASPER (`split_document_chunks` / `split_sentence_leaves`), respeitando `chunk_size_tokens` quando configurado. Reindex é obrigatório para fontes longas já indexadas na política v1.
+
+Código (SWE): `CodeRepoIngestor` usa símbolos AST (módulo, blocos intersticiais/finais, classe, função) e arestas `contains`/`import` (inclusive imports relativos) além das sequenciais.
+
+## Alocação de orçamento de contexto e citações
+
+- `BriefingPacket.as_context()` e `BasinRAG._budgeted_rag_prompts_with_refs()` usam alocação medida em duas passagens com truncamento exato via busca binária (`truncate_to_token_budget()`) e packing submodular (`SubmodularBudgetPacker`).
+- `BasinRAGRetriever` hidrata `_parent_context_text()` somente uma vez por intervalo pai (sem duplicar janelas nos vizinhos) e isola o cache de embeddings por `(encoder_revision, query_prompt, text)`.
+- No WebSocket `/chat`, as referências emitidas e `allowed_refs` refletem exatamente o conjunto de `[ref:...]` incluído no prompt orçamentado.
 
 O gate usa o mesmo kernel de pool: agrega **documentos** sobre o `candidate_k` / união BM25 (não corta nós em `top_k` antes), depois `rescue` e o corte de saída. `top_k` é o número de papers; `candidate_k` vem de `HybridSearch.resolve_candidate_k`. Cross-encoder no gate também é ignorado em índices flat. Sistema aditivo `hybrid_min_topo_rrf` valida o 3º canal sem remapear `hybrid_min`.
 

@@ -20,6 +20,8 @@ Isso mede só SciFact. Não publique este número como média BEIR nem como scor
 
 Híbrido sem CE, sentence-window, 1005 queries: nDCG@10 **0.430**. Com CE: **0.421**. Detalhe e comandos: [docs/EVAL.md](docs/EVAL.md). O produto deixa o cross-encoder opt-in.
 
+Na corrida de validação controlada `results/runs/validation-arxiv-upgrades-20261125-104646/benchmark.json` (`BAAI/bge-base-en-v1.5` `@dd9f4294…`, CE desligado), a promoção de `doc_agg_alpha=0.50` atingiu **0.45479** em `hybrid_min` e **0.46099** em `hybrid_min_topo_rrf` mantendo invariância exata em SciFact (**0.74513**); trata-se de ablação controlada pontual e não de média completa de cinco tarefas MTEB de release.
+
 ## Protocolo reproduzível
 
 Execute cada avaliação com um diretório de saída novo e exclusivo. Não reutilize nem mescle diretórios de runs anteriores. Grave a revisão do código, versão de Python e dependências, encoder/tokenizer, corpus e split, parâmetros, tarefas solicitadas e concluídas, e o hardware usado. Um score agregado só representa uma bateria completa se todas as tarefas esperadas concluírem com sucesso nesta mesma execução.
@@ -56,7 +58,7 @@ Essa recuperação **não é `% Resolved`**. O indicador oficial só pode ser pu
 ## Defaults e configuração registrados
 
 - Encoder padrão: `BAAI/bge-base-en-v1.5` com o prefixo BGE de consulta.
-- Ranking padrão: BM25 + FAISS com RRF; `experimental_topology` é opt-in.
+- Ranking padrão: BM25 + FAISS com RRF; `doc_agg_alpha=0.50` (agregação multi-chunk, `1.0` como opt-out legado); `use_diff_prf=False` e `experimental_topology` permanecem opt-in.
 - Chunk legado: `chunk_size=512` e `chunk_overlap=128`, em caracteres. Opções de tokens são aditivas e devem ser registradas quando usadas.
 - Reranking: documente se habilitado. Default de produto e a arena MTEB reproduzível acima desligam reranking (`--no-rerank` / `--skip-rerank`).
 - Índice, tokenizer, tamanho/overlap de chunks e batch de embeddings: inclua os valores efetivos no protocolo do run.

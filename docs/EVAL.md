@@ -128,6 +128,18 @@ Sentence-window (256/32), RM3, BM25@10, rescue m=2.
 
 Por isso o produto deixa o cross-encoder **opt-in**.
 
+### Upgrades arXivRetrieval (Run `results/runs/validation-arxiv-upgrades-20261125-104646/benchmark.json`)
+
+Encoder `BAAI/bge-base-en-v1.5` (`dd9f42942e0729b6c53632f3c23b0e801f236569`), CE desligado (`use_rerank=False`):
+
+- **SciFact (`test`, 300 queries, índice flat congelado)**: invariância exata com `doc_agg_alpha` em `0.50` ou `1.0` (`bm25_pure=0.67090`, `hybrid_min = hybrid_min_topo = hybrid_min_topo_rrf = 0.74513`, $\Delta=0.00000$). Com `use_diff_prf=True`: `nDCG@10 = 0.74460`.
+- **QASPER (`validation` oficial, 1.005 queries, 281 papers, índice 256/32 congelado)**:
+  - `baseline (alpha=1.0)`: `hybrid_min = 0.44204` (`17.38 ms/q`), `hybrid_min_topo_rrf = 0.44711` (`MRR@10 = 0.41077`, `Recall@10 = 0.56716`, `28.66 ms/q`).
+  - **`doc_agg_alpha=0.50` (promovido a padrão)**: `hybrid_min = 0.45479` (+0.01275 nDCG@10, `17.68 ms/q`), `hybrid_min_topo_rrf = 0.46099` (+0.01388 nDCG@10, `MRR@10 = 0.42723`, `Recall@10 = 0.57114`, `30.61 ms/q`).
+  - `use_diff_prf=True` permanece **opt-in** por reduzir `nDCG@10` neste corpus (`0.45607` em `alpha=0.50` vs `0.46099` sem DIFF) e elevar latência.
+- **Briefing (`50q`, `max_tokens=400`) e pré-filtro**: `50/50` dentro do orçamento (`387.44` tokens médios, `5.0` hubs, `5.0` neighbors, `0` duplicatas exatas); sanidade de `filters={"doc_id": "1912.01214"}` na query `9a05a5f4351db75da371f7ac12eb0b03607c4b87` retornou `5/5` hits do documento-alvo e briefing de `390` tokens `100%` compatível com o filtro.
+- **SWE-bench Lite `pallets/flask` (`4045`, `4992`, `5063`, `python-ast-symbols-v2`)**: arestas `calls` limitadas (`max_out_degree = 26–29`, média não-nula `3.54–3.65`); `doc_agg_alpha=0.50` elevou `Hit@5` de `66.7%` (`MRR = 0.5476` em `alpha=1.0`, `0.5370` antes de WP1/WP2) para **`100.0%`** (`Hit@10 = 100.0%`, **`MRR = 0.5667`**), mantendo o `brief()` em `380` tokens `<= 400` com compactação AST.
+
 ## Claims permitidos em PRs
 
 - Cite commit, comando, diretório de run, encoder/revisão, corpus/split e se o CE estava ligado.

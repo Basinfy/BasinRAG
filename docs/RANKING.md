@@ -20,6 +20,8 @@ Flags aditivas:
 |---|---|
 | `BASINRAG_EXPAND_GRAPH=true` | Só `expand_graph` no híbrido (sem hop/DRF). No-op em flat. |
 | `BASINRAG_TOPO_CHANNEL_BETA=0.15` | Peso β do 3º canal quando `ranking_mode=hybrid_topo_rrf` (clamp `[0, 0.3]`). |
+| `BASINRAG_DOC_AGG_ALPHA=0.50` | Padrão (`0.50`). Agregação multi-chunk por documento (`aggregate_document_scores`, top-$m=3$); `1.0` restaura `max` legado. No-op em índices flat (SciFact). |
+| `BASINRAG_USE_DIFF_PRF=false` | Opt-in (`true` ativa PRF direcional sem LLM via `diff_reformulate()` sobre top-$K$ denso mantendo `confidence` na query original). |
 
 ## Dois caminhos de índice
 
@@ -37,15 +39,15 @@ O retriever escolhe constantes a partir da geometria do índice (`index_is_flat`
 | Bacias no briefing | 1:1; não acrescentam contexto | Irmãos ρ hidratados após as sementes + `interleave_by_mass` multi-bacia |
 | `hybrid_topo_rrf` | Idêntico a `hybrid_rrf` | 3º canal no pool RRF (`Hub-Penalized Flux`, sem atalho `virtual-edge` geodésico) |
 
-Em expansão de grafo (`expand_graph=True`), `_expand_graph_candidates` ignora nós de trânsito com grau ≥ `compute_hub_threshold()` (`max(50, p99)`) e limita a ramificação a $\lfloor\sqrt{N}\rfloor$. Quando `document_pool=False`, múltiplos chunks do mesmo documento são preservados via `diversify_by_document()` com desempate determinístico por `(score, doc_id)`.
+Em expansão de grafo (`expand_graph=True`), `_expand_graph_candidates` ignora nós de trânsito com grau ≥ `compute_hub_threshold()` (`max(50, p99)`) e limita a ramificação a $\lfloor\sqrt{N}\rfloor$. Quando `document_pool=False`, múltiplos chunks do mesmo documento são preservados via `diversify_by_document()` com agregação multi-chunk `aggregate_document_scores(..., doc_agg_alpha=0.50, doc_agg_top_m=3)` (`1.0` restaura máximo puro) e desempate determinístico por `(score, doc_id)`. Em pré-filtragem (`filters={"doc_id"|"source"|"file_path"|"kind": ...}`), `resolve_allowed_node_ids()` aplica AND entre chaves antes do BM25, FAISS adaptativo e hidratação do `brief()`.
 
 Ingestão de produto é **adaptativa** (`chunk_policy_version=2`): documentos curtos (`len <= 4000` caracteres) usam o splitter legado **512 / 128**; documentos longos usam as mesmas folhas sentence-window **256 / 32** que o gate QASPER (`split_document_chunks` / `split_sentence_leaves`), respeitando `chunk_size_tokens` quando configurado. Reindex é obrigatório para fontes longas já indexadas na política v1.
 
-Código (SWE): `CodeRepoIngestor` usa símbolos AST (módulo, blocos intersticiais/finais, classe, função) e arestas `contains`/`import` (inclusive imports relativos) além das sequenciais.
+Código (SWE): `CodeRepoIngestor` (`python-ast-symbols-v2`) usa símbolos AST preservando `@decorator` nos spans (módulo, blocos intersticiais/finais, classe, função) e arestas `contains`/`import`/`calls` anti-hub (exclusão de builtins e alvos ligados apenas quando $\le 3$ definições no repo) além das sequenciais; `bm25_node_text()` indexa `file_path`, `symbol`, `parent_symbol`, `title` e `section` sem alterar `doc_id` flat; `apply_code_mention_prior()` aplica bônus determinístico restrito a nós com metadados de código.
 
 ## Alocação de orçamento de contexto e citações
 
-- `BriefingPacket.as_context()` e `BasinRAG._budgeted_rag_prompts_with_refs()` usam alocação medida em duas passagens com truncamento exato via busca binária (`truncate_to_token_budget()`) e packing submodular (`SubmodularBudgetPacker`).
+- `BriefingPacket.as_context()` e `BasinRAG._budgeted_rag_prompts_with_refs()` usam alocação medida em duas passagens com remoção de quase-duplicatas (`prune_redundant_texts()`), compactação AST assinatura+docstring (`compact_code_signature()`) ao estourar o orçamento em código, avanço sobre itens excedentes até o piso residual (`< 12` tokens) em vez de interromper o loop, truncamento exato via busca binária (`truncate_to_token_budget()`) e packing submodular (`SubmodularBudgetPacker`).
 - `BasinRAGRetriever` hidrata `_parent_context_text()` somente uma vez por intervalo pai (sem duplicar janelas nos vizinhos) e isola o cache de embeddings por `(encoder_revision, query_prompt, text)`.
 - No WebSocket `/chat`, as referências emitidas e `allowed_refs` refletem exatamente o conjunto de `[ref:...]` incluído no prompt orçamentado.
 

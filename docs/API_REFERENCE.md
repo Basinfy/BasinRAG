@@ -11,9 +11,9 @@ BasinRAG combina BM25 e FAISS por RRF no modo padrão `hybrid_rrf`. Em índices 
 - **`ingest(path)`** — incorpora arquivos novos ou atualizados por ID. Não remove fontes ausentes; use `sync` para sincronizar uma raiz.
 - **`sync(path)`** — sincroniza um arquivo ou diretório: substitui os chunks das fontes alteradas e remove, dentro do escopo sincronizado, fontes suportadas que desapareceram. Retorna a quantidade de chunks ingeridos na operação.
 - **`reindex(path)`** — constrói um índice novo apenas com o conteúdo de `path`; retorna a quantidade de chunks ingeridos.
-- **`query(question, search_type=None, top_k=None)`** — retorna `langchain_core.documents.Document`. Os overrides valem somente para aquela chamada.
-- **`brief(question, search_type=None, top_k=None)`** — retorna um `BriefingPacket` com sementes recuperadas, contexto e `node_ids`; `packet.as_context(max_tokens=...)` aplica alocação em duas passagens com truncamento medido.
-- **`chat(question)`** — gera uma resposta em streaming com o LLM configurado usando `_budgeted_rag_prompts_with_refs()` para respeitar `context_window_tokens - generation_reserve_tokens` e sincronizar referências citáveis. O limiar `min_confidence` pode levar à abstenção; o valor de confiança atual é uma heurística de similaridade e não uma probabilidade calibrada.
+- **`query(question, search_type=None, top_k=None, *, filters=None)`** — retorna `langchain_core.documents.Document`. Os overrides valem somente para aquela chamada; `filters` aceita mapeamento opcional (`doc_id`, `source`, `file_path`, `kind`) com semântica AND entre chaves antes do BM25/FAISS.
+- **`brief(question, search_type=None, top_k=None, *, filters=None)`** — retorna um `BriefingPacket` com sementes recuperadas, contexto e `node_ids`; `packet.as_context(max_tokens=...)` aplica alocação em duas passagens com poda de duplicatas, compactação AST para código e truncamento medido.
+- **`chat(question, *, filters=None)`** — gera uma resposta em streaming com o LLM configurado usando `_budgeted_rag_prompts_with_refs()` para respeitar `context_window_tokens - generation_reserve_tokens` e sincronizar referências citáveis. O limiar `min_confidence` pode levar à abstenção; o valor de confiança atual é uma heurística de similaridade e não uma probabilidade calibrada.
 
 `search_type` aceita `auto`, `hybrid`, `local` ou `global`. Prefira `hybrid` para a referência BM25 + FAISS. A expansão local pode adicionar contexto ao briefing sem alterar a ordem das sementes no modo padrão.
 
@@ -30,6 +30,8 @@ BasinRAG combina BM25 e FAISS por RRF no modo padrão `hybrid_rrf`. Em índices 
 | `ranking_mode` | `str` | `"hybrid_rrf"` | `hybrid_rrf` é produção; `experimental_topology` e `hybrid_topo_rrf` são opt-in e requerem ablação. |
 | `expand_graph` | `bool` | `False` | Expande candidatos no grafo sem hop/DRF; no-op em flat. |
 | `topo_channel_beta` | `float` | `0.15` | Peso do 3º canal RRF quando `ranking_mode=hybrid_topo_rrf` (`[0, 0.3]`). |
+| `doc_agg_alpha` | `float` | `0.50` | Agregação multi-chunk por documento (top-3 + max); `1.0` restaura máximo legado; no-op em flat. |
+| `use_diff_prf` | `bool` | `False` | Opt-in do DIFF directional dense PRF (2ª passada FAISS sem LLM, mantendo `confidence` original). |
 | `chunk_size` | `int` | `512` | Tamanho legado do splitter, em caracteres. |
 | `chunk_overlap` | `int` | `128` | Overlap legado do splitter, em caracteres. |
 | `chunk_size_tokens` | `int \| None` | `None` | Limite aditivo de tokens, limitado à capacidade do encoder. |
@@ -54,6 +56,7 @@ Ordem de precedência: **argumentos explícitos > variáveis do processo > `.env
 | `BASINRAG_LLM_PROVIDER`, `BASINRAG_LLM_MODEL` | Provedor e modelo para chat/L3. |
 | `BASINRAG_SEARCH_TYPE`, `BASINRAG_RANKING_MODE` | Modo de busca e ranking (`hybrid_rrf` / `experimental_topology` / `hybrid_topo_rrf`). |
 | `BASINRAG_EXPAND_GRAPH`, `BASINRAG_TOPO_CHANNEL_BETA` | Expand isolado; peso β do canal topológico. |
+| `BASINRAG_DOC_AGG_ALPHA`, `BASINRAG_USE_DIFF_PRF` | Agregação multi-chunk (`0.50`, `1.0` legado); DIFF dense PRF (opt-in). |
 | `BASINRAG_USE_RERANK`, `BASINRAG_MIN_CONFIDENCE` | Reranking e limiar de abstenção. |
 | `BASINRAG_CHUNK_SIZE`, `BASINRAG_CHUNK_OVERLAP` | Opções legadas de chunk em caracteres. |
 | `BASINRAG_CHUNK_SIZE_TOKENS`, `BASINRAG_CHUNK_OVERLAP_TOKENS` | Opções aditivas em tokens. |
@@ -79,8 +82,8 @@ A aplicação FastAPI é `basinrag.api.server:app`. Inicie pela CLI com `basinra
 - **Autenticação WebSocket:** Bearer ou cookie `basinrag_session` same-origin (`SameSite=Lax` ou `Strict`) com Origin na allowlist. A chave é obrigatória no startup, salvo modo local explícito e loopback.
 - **`GET /livez`** — processo ativo, sem depender do snapshot.
 - **`GET /readyz`** — `{"status": "ready"}` quando o snapshot carrega; 503 caso contrário. Sem `build_id` (detalhe de índice só autenticado).
-- **`POST /query`** — corpo JSON com `query`, `search_type` (`auto|local|global|hybrid`) e `top_k` (1–50). Resultados incluem ref, texto, fonte, página, posição e papel, sem caminho absoluto. Sem snapshot válido, responde 503.
-- **`WS /chat`** — cada mensagem recaptura o snapshot ativo (swap atômico não deixa a conexão presa ao índice antigo). Mensagens JSON limitadas; eventos incluem request id, tokens, referências, erro e conclusão. Citações são validadas contra referências recuperadas; geração é cancelada ao desconectar.
+- **`POST /query`** — corpo JSON com `query`, `search_type` (`auto|local|global|hybrid`), `top_k` (1–50) e `filters` opcional (`doc_id`, `source`, `file_path`, `kind`; máx. 4 chaves, 1–32 valores por chave, até 256 caracteres). Resultados incluem ref, texto, fonte, página, posição e papel, sem caminho absoluto. Sem snapshot válido, responde 503.
+- **`WS /chat`** — cada mensagem recaptura o snapshot ativo (swap atômico não deixa a conexão presa ao índice antigo). Mensagens JSON limitadas aceitam `filters` validado na mesma allowlist; eventos incluem request id, tokens, referências, erro e conclusão. Citações são validadas contra referências recuperadas; geração é cancelada ao desconectar.
 - **Limites:** corpo WS 8 KiB, até 64 conexões, 8 gerações simultâneas e timeout de 120 s. Configure `BASINRAG_TRUSTED_PROXIES` somente para IP encaminhado; isso nunca autentica.
 - **CORS/Origin:** allowlist explícita; wildcard não é aceito. Origem WebSocket também é validada.
 

@@ -1,7 +1,8 @@
 import asyncio
 import logging
 import math
-from typing import Any, AsyncGenerator
+import os
+from typing import Any, AsyncGenerator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -11,9 +12,19 @@ RETRY_BASE_DELAY = 2.0
 class UniversalLLM:
     """Abstração universal para provedores LLM."""
     
-    def __init__(self, provider: str = "ollama", model_name: str = "llama3"):
+    def __init__(
+        self,
+        provider: str = "ollama",
+        model_name: str = "llama3",
+        *,
+        timeout: Optional[float] = None,
+    ):
         self.provider = provider.lower()
         self.model_name = model_name
+        if timeout is None:
+            raw_timeout = os.environ.get("BASINRAG_LLM_TIMEOUT", "").strip()
+            timeout = float(raw_timeout) if raw_timeout else None
+        self.timeout: Optional[float] = timeout
         self._llm: Any = None
         self._tokenizer: Any = None
         self._tokenizer_checked = False
@@ -75,12 +86,37 @@ class UniversalLLM:
         # CJK ideographs often consume one token each.
         return max(1, cjk + math.ceil(latin / 2.5) + math.ceil(punctuation / 2))
 
+    @staticmethod
+    def _normalize_chunk_text(content: Any) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and "text" in item:
+                    parts.append(str(item["text"]))
+                else:
+                    parts.append(str(item))
+            return "".join(parts)
+        return str(content)
+
     def _ensure_ollama(self):
         if self._llm is not None:
             return
         try:
             from langchain_ollama import ChatOllama
-            self._llm = ChatOllama(model=self.model_name, temperature=0.3)
+            kwargs: dict[str, Any] = {"model": self.model_name, "temperature": 0.3}
+            if self.timeout is not None:
+                kwargs["client_kwargs"] = {"timeout": self.timeout}
+            try:
+                self._llm = ChatOllama(**kwargs)
+            except TypeError:
+                kwargs.pop("client_kwargs", None)
+                self._llm = ChatOllama(**kwargs)
         except ImportError:
             raise ImportError(
                 "langchain-ollama não instalado. "
@@ -98,14 +134,23 @@ class UniversalLLM:
                     "Instale com: pip install langchain-openai"
                 )
             if self._llm is None:
-                self._llm = ChatOpenAI(model=self.model_name, temperature=0.3)
+                kwargs: dict[str, Any] = {"model": self.model_name, "temperature": 0.3}
+                if self.timeout is not None:
+                    kwargs["timeout"] = self.timeout
+                try:
+                    self._llm = ChatOpenAI(**kwargs)
+                except TypeError:
+                    kwargs.pop("timeout", None)
+                    self._llm = ChatOpenAI(**kwargs)
             from langchain_core.messages import SystemMessage, HumanMessage
             messages = [
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=user_prompt)
             ]
             async for chunk in self._llm.astream(messages):
-                yield chunk.content
+                text = self._normalize_chunk_text(getattr(chunk, "content", chunk))
+                if text:
+                    yield text
 
         elif self.provider == "ollama":
             self._ensure_ollama()
@@ -119,7 +164,9 @@ class UniversalLLM:
             ]
             
             async for chunk in self._llm.astream(messages):
-                yield chunk.content
+                text = self._normalize_chunk_text(getattr(chunk, "content", chunk))
+                if text:
+                    yield text
                 
         else:
             raise ValueError(f"Provedor {self.provider} não suportado.")
@@ -132,6 +179,8 @@ class UniversalLLM:
                 async for token in self.chat_stream(system_prompt, user_prompt):
                     result.append(token)
                 return "".join(result)
+            except (ImportError, ValueError, TypeError):
+                raise
             except Exception as e:
                 if attempt == MAX_RETRIES - 1:
                     logger.error(f"LLM falhou após {MAX_RETRIES} tentativas: {e}")

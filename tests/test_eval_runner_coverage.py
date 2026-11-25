@@ -142,19 +142,23 @@ def test_qasper_loaders_parse_fake_datasets_and_fallback(monkeypatch):
 
     def fake_load(*args, **kwargs):
         calls.append(kwargs)
-        if len(calls) == 1:
-            raise TypeError("trust flag required")
-        return qasper_rows
+        raise RuntimeError("hf dataset unavailable")
 
     monkeypatch.setattr("datasets.load_dataset", fake_load)
+    monkeypatch.setattr(qasper_evidence, "_load_official_qasper_v03", lambda: qasper_rows)
     corpus, queries, evidence = qasper_evidence.load_qasper_evidence(None, None)
     assert "## Methods\nfirst\nsecond" in corpus["paper-1"]
     assert queries == {"paper-1::q0": "What happened?"}
     assert evidence["paper-1::q0"] == ["first evidence", "highlight"]
-    assert calls[-1]["trust_remote_code"] is True
+    assert all("trust_remote_code" not in call for call in calls)
 
     expected = ({"fallback": "doc"}, {"q": "query"}, {"q": ["evidence"]})
     monkeypatch.setattr("datasets.load_dataset", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setattr(
+        qasper_evidence,
+        "_load_official_qasper_v03",
+        lambda: (_ for _ in ()).throw(RuntimeError("tarball unavailable")),
+    )
     monkeypatch.setattr(qasper_evidence, "load_arxiv_passage_evidence", lambda *args: expected)
     assert qasper_evidence.load_qasper_evidence(1, 1) == expected
 

@@ -118,6 +118,9 @@ def split_document_chunks(
 ) -> tuple:
     """Choose leaf policy per document. Short → configured splitter; long → sentence-window."""
     text = text or ""
+    if getattr(splitter, "chunk_size_tokens", None) is not None and force_policy != "sentence_window":
+        chunks = [chunk for chunk in splitter.split_text(text) if chunk and str(chunk).strip()]
+        return chunks, "tokens"
     use_sentence = force_policy == "sentence_window" or (
         force_policy != "legacy_char" and len(text) > int(threshold_chars)
     )
@@ -125,6 +128,21 @@ def split_document_chunks(
         leaves = [
             chunk for chunk in split_sentence_leaves(text, long_size, long_overlap) if chunk.strip()
         ]
+        max_content_tokens = getattr(splitter, "max_content_tokens", None) if splitter is not None else None
+        if (
+            max_content_tokens is not None
+            and hasattr(splitter, "token_count")
+            and hasattr(splitter, "_split_by_tokens")
+        ):
+            bounded: List[str] = []
+            for leaf in leaves:
+                if splitter.token_count(leaf) <= max_content_tokens:
+                    bounded.append(leaf)
+                else:
+                    bounded.extend(
+                        sub for sub in splitter._split_by_tokens(leaf, max_content_tokens, 0) if sub.strip()
+                    )
+            leaves = bounded
         return leaves, "sentence_window"
     if splitter is None:
         splitter = RecursiveCharacterTextSplitter(
@@ -454,7 +472,7 @@ class BasinIngestor:
                 meta = dict((metadata_list[i] if metadata_list else {}) or {})
                 meta["doc_id"] = meta.get("doc_id") or source
                 meta["role"] = "child"
-                if meta.get("leaf_policy") == "sentence_window":
+                if meta.get("leaf_policy") in (None, "sentence_window"):
                     meta["parent_span"] = [
                         max(0, i - SENTENCE_WINDOW_RADIUS),
                         min(n - 1, i + SENTENCE_WINDOW_RADIUS),
@@ -532,19 +550,42 @@ class BasinIngestor:
         texts = []
         metadata_list = []
         if ext in _PDF_EXTS:
-            combined = "\n\n".join(raw_text for raw_text, _ in docs)
+            parts: List[str] = []
+            page_spans: List[tuple[int, int, Dict[str, Any]]] = []
+            cursor = 0
+            for idx, (raw_text, doc_meta) in enumerate(docs):
+                if idx > 0:
+                    cursor += 2
+                end = cursor + len(raw_text)
+                parts.append(raw_text)
+                page_spans.append((cursor, end, dict(doc_meta)))
+                cursor = end
+            combined = "\n\n".join(parts)
             if len(combined) > ADAPTIVE_THRESHOLD_CHARS:
                 chunks, policy = split_document_chunks(combined, splitter=self.splitter)
+                search_pos = 0
                 for chunk in chunks:
+                    pos = combined.find(chunk, search_pos)
+                    if pos == -1:
+                        pos = search_pos
+                    else:
+                        search_pos = pos + 1
+                    chunk_meta: Dict[str, Any] = {"leaf_policy": policy}
+                    for span_start, span_end, span_meta in page_spans:
+                        if span_start <= pos < span_end or (pos < span_end and pos + len(chunk) > span_start):
+                            if "page" in span_meta:
+                                chunk_meta["page"] = span_meta["page"]
+                            break
                     texts.append(chunk)
-                    metadata_list.append({"leaf_policy": policy})
+                    metadata_list.append(chunk_meta)
                 return texts, metadata_list
         for raw_text, doc_meta in docs:
             chunks, policy = split_document_chunks(raw_text, splitter=self.splitter)
             for chunk in chunks:
                 texts.append(chunk)
                 meta = dict(doc_meta)
-                meta["leaf_policy"] = policy
+                if policy != "legacy_char":
+                    meta["leaf_policy"] = policy
                 metadata_list.append(meta)
         return texts, metadata_list
 

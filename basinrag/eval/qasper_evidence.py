@@ -24,7 +24,7 @@ except Exception:
 
 from ..factory import BasinRAG, BasinRAGConfig
 from .gate import QUERY_PROMPT, GateSearcher, write_json
-from .run_gate import index_long_docs
+from .run_gate import _load_official_qasper_v03, index_long_docs
 
 
 def _repo_root() -> Path:
@@ -130,16 +130,16 @@ def load_qasper_evidence(
         raise RuntimeError("datasets is required (`pip install datasets`)") from exc
 
     try:
+        ds: Any = load_dataset("allenai/qasper", split="validation")
+    except Exception as first_err:
         try:
-            ds = load_dataset("allenai/qasper", split="validation")
-        except TypeError:
-            ds = load_dataset("allenai/qasper", split="validation", trust_remote_code=True)
-        except Exception as first_err:
-            print(f"[qasper_evidence] allenai/qasper failed ({first_err}); arxiv fallback", flush=True)
+            ds = _load_official_qasper_v03()
+        except Exception as err:
+            print(
+                f"[qasper_evidence] allenai/qasper failed ({first_err}); official v0.3 failed ({err}); arxiv fallback",
+                flush=True,
+            )
             return load_arxiv_passage_evidence(max_papers, max_queries)
-    except Exception as err:
-        print(f"[qasper_evidence] allenai/qasper failed ({err}); arxiv fallback", flush=True)
-        return load_arxiv_passage_evidence(max_papers, max_queries)
 
     corpus: Dict[str, str] = {}
     queries: Dict[str, str] = {}

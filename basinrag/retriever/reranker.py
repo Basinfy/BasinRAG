@@ -1,3 +1,4 @@
+import threading
 from typing import Any, List, Sequence, Tuple
 from ..logging_config import setup_logging
 
@@ -7,14 +8,24 @@ logger = setup_logging()
 class CrossEncoderReranker:
     """Cross-encoder reranker (defaults to BAAI/bge-reranker-v2-m3); skip when the model cannot load."""
 
-    def __init__(self, model_name: str = "BAAI/bge-reranker-v2-m3", max_length: int = 512, revision: str | None = None):
+    def __init__(
+        self,
+        model_name: str = "BAAI/bge-reranker-v2-m3",
+        max_length: int = 512,
+        revision: str | None = None,
+    ):
         self.model_name = model_name
         self.max_length = max_length
         self.revision = revision
         self._model: Any = None
+        self._load_lock = threading.Lock()
 
     def _load_model(self):
-        if self._model is None:
+        if self._model is not None:
+            return
+        with self._load_lock:
+            if self._model is not None:
+                return
             import sys
             try:
                 import torch.distributed._tensor as _t

@@ -1,8 +1,15 @@
 import re
-import spacy
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 import math
 from collections import defaultdict
+
+spacy: Any
+try:
+    import spacy as _spacy
+    spacy = _spacy
+except ImportError:
+    spacy = None
+
 
 class GraphRAGBaseline:
     """
@@ -12,7 +19,17 @@ class GraphRAGBaseline:
     e recuperação via Graph Walk com propagação de ativação (multi-hop).
     """
     def __init__(self):
-        self.nlp = spacy.load("en_core_web_sm")
+        if spacy is None:
+            raise ImportError(
+                "spacy não está instalado. Instale spaCy e o modelo `en_core_web_sm` "
+                "para usar GraphRAGBaseline."
+            )
+        try:
+            self.nlp = spacy.load("en_core_web_sm")
+        except OSError as exc:
+            raise RuntimeError(
+                "Modelo spaCy `en_core_web_sm` ausente. Execute: python -m spacy download en_core_web_sm"
+            ) from exc
         self.entity_to_docs: Dict[str, Set[str]] = defaultdict(set)
         self.doc_to_entities: Dict[str, Set[str]] = defaultdict(set)
         self.entity_df: Dict[str, int] = defaultdict(int)

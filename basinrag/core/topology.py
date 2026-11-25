@@ -140,6 +140,8 @@ class BasinTopologyEngine:
             for i in range(len(ids) - 1):
                 self.graph.add_edge(ids[i], ids[i + 1], weight=1.0, type="sequential")
 
+        self._link_structural_edges()
+
         # Note: virtual-edge linking is deferred to _link_semantic_neighbors(),
         # called after partition_into_basins() to enable across-basin filtering.
 
@@ -157,6 +159,31 @@ class BasinTopologyEngine:
 
     MAX_SEMANTIC_DEGREE = 5
     SEMANTIC_SIM_THRESHOLD = 0.85
+
+    def _link_structural_edges(self, chunks: Optional[List[Dict[str, Any]]] = None) -> None:
+        """Add contains/import edges declared in chunk metadata across the full graph."""
+        from ..indexer.code_ast import resolve_structural_links
+
+        nodes_payload = [
+            {
+                "id": nid,
+                "source": data.get("source", ""),
+                "metadata": data.get("metadata") or {},
+            }
+            for nid, data in self.graph.nodes(data=True)
+        ]
+        if not nodes_payload and chunks:
+            nodes_payload = chunks
+
+        for parent, child, edge_type in resolve_structural_links(nodes_payload):
+            if parent not in self.graph or child not in self.graph or parent == child:
+                continue
+            if self.graph.has_edge(parent, child):
+                # Sequential edges already connect many parent→child pairs in-file;
+                # annotate the structural role without dropping the sequential type.
+                self.graph.edges[parent, child][edge_type] = True
+            else:
+                self.graph.add_edge(parent, child, weight=1.0, type=edge_type)
 
     def _link_semantic_neighbors(self):
         """Inject kNN virtual edges across different basins only.
@@ -243,7 +270,7 @@ class BasinTopologyEngine:
         *,
         experimental_topology: bool = False,
     ):
-        """Partition along Ï† (sequential successor), not PageRank."""
+        """Partition along φ (sequential successor), not PageRank."""
         logger.info("Criando bacias de atracao (grafo funcional)...")
         if not self.graph.nodes:
             self.basins = {}

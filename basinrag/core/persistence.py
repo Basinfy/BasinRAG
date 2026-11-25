@@ -11,7 +11,7 @@ import zipfile
 import numpy as np
 import networkx as nx
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator
+from typing import Any, Dict, Iterator, Optional
 from filelock import FileLock
 from ..logging_config import setup_logging
 
@@ -401,7 +401,16 @@ class BasinPersistence:
             connection.close()
 
     @staticmethod
-    def _validate_build(build_dir: str, node_ids, embedding_shape, engine=None) -> None:
+    def _validate_build(
+        build_dir: str,
+        node_ids,
+        embedding_shape,
+        engine=None,
+        *,
+        meta: Optional[Dict[str, Any]] = None,
+        verify_checksums: bool = True,
+        verify_embeddings_archive: bool = True,
+    ) -> None:
         required = (
             "node_ids.json", "embeddings.npz", "graph.json", "meta.json",
             "successor.db", "attractor.db", "bm25.json",
@@ -412,23 +421,26 @@ class BasinPersistence:
         if not node_ids or len(embedding_shape) != 2 or embedding_shape[1] <= 0:
             raise ValueError("Snapshot v3 deve conter nós e embeddings não vazios")
 
-        with open(os.path.join(build_dir, "meta.json"), "r", encoding="utf-8") as stream:
-            meta = json.load(stream)
-        BasinPersistence._validate_artifact_checksums(build_dir, meta)
+        if meta is None:
+            with open(os.path.join(build_dir, "meta.json"), "r", encoding="utf-8") as stream:
+                meta = json.load(stream)
+        if verify_checksums:
+            BasinPersistence._validate_artifact_checksums(build_dir, meta)
 
-        embedding_path = os.path.join(build_dir, "embeddings.npz")
-        with zipfile.ZipFile(embedding_path) as archive:
-            corrupt_entry = archive.testzip()
-            if corrupt_entry:
-                raise ValueError(f"Embedding compactado corrompido: {corrupt_entry}")
-            with archive.open("vectors.npy") as vectors_file:
-                version = np.lib.format.read_magic(vectors_file)
-                if version == (1, 0):
-                    saved_shape, _fortran, _dtype = np.lib.format.read_array_header_1_0(vectors_file)
-                else:
-                    saved_shape, _fortran, _dtype = np.lib.format.read_array_header_2_0(vectors_file)
-        if tuple(saved_shape) != tuple(embedding_shape):
-            raise ValueError("Dimensão serializada dos embeddings difere da matriz em memória")
+        if verify_embeddings_archive:
+            embedding_path = os.path.join(build_dir, "embeddings.npz")
+            with zipfile.ZipFile(embedding_path) as archive:
+                corrupt_entry = archive.testzip()
+                if corrupt_entry:
+                    raise ValueError(f"Embedding compactado corrompido: {corrupt_entry}")
+                with archive.open("vectors.npy") as vectors_file:
+                    version = np.lib.format.read_magic(vectors_file)
+                    if version == (1, 0):
+                        saved_shape, _fortran, _dtype = np.lib.format.read_array_header_1_0(vectors_file)
+                    else:
+                        saved_shape, _fortran, _dtype = np.lib.format.read_array_header_2_0(vectors_file)
+            if tuple(saved_shape) != tuple(embedding_shape):
+                raise ValueError("Dimensão serializada dos embeddings difere da matriz em memória")
 
         with open(os.path.join(build_dir, "node_ids.json"), "r", encoding="utf-8") as stream:
             saved_ids = json.load(stream)
@@ -605,14 +617,20 @@ class BasinPersistence:
         with open(os.path.join(root, "node_ids.json"), "r", encoding="utf-8") as stream:
             saved_node_ids = json.load(stream)
         with np.load(os.path.join(root, "embeddings.npz"), allow_pickle=False) as archive:
-            saved_shape = archive["vectors"].shape
-        self._validate_build(root, saved_node_ids, saved_shape)
+            vectors = np.array(archive["vectors"], copy=True)
+        saved_shape = vectors.shape
+        self._validate_build(
+            root,
+            saved_node_ids,
+            saved_shape,
+            meta=meta,
+            verify_checksums=False,
+            verify_embeddings_archive=False,
+        )
 
         graph_path = os.path.join(root, "graph.json")
         with open(graph_path, "r", encoding="utf-8") as stream:
             graph = load_graph(json.load(stream))
-        with np.load(os.path.join(root, "embeddings.npz"), allow_pickle=False) as archive:
-            vectors = archive["vectors"]
         if vectors.shape != tuple(saved_shape) or not np.isfinite(vectors).all():
             raise ValueError("Snapshot contém matriz de embeddings inválida")
         node_ids = saved_node_ids

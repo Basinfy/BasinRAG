@@ -54,6 +54,7 @@ version = { attr = "basinrag._version.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra -q"
 
 [tool.mypy]

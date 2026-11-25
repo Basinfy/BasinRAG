@@ -423,7 +423,7 @@ def run_one_task(
     print(f"{'='*70}\n")
 
     rag = BasinRAG.create(
-        storage_dir=storage_dir,
+        storage_dir=str(storage_dir),
         encoder_model=encoder_model,
         encoder_revision=encoder_revision,
         reranker_model=reranker_model,
@@ -510,7 +510,7 @@ def main():
     parser.add_argument("--search-type", type=str, default="hybrid")
     parser.add_argument(
         "--ranking-mode",
-        choices=("hybrid_rrf", "experimental_topology"),
+        choices=("hybrid_rrf", "experimental_topology", "hybrid_topo_rrf"),
         default="hybrid_rrf",
         help="RRF de referência (padrão) ou ranking topológico experimental",
     )

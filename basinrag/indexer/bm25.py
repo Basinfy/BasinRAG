@@ -11,6 +11,8 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 from threading import local
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 from ..core.ids import tokenize
 
 K1 = 1.2
@@ -157,27 +159,25 @@ def detect_language(text: str, default: Optional[str] = None) -> Optional[str]:
         return default
     lower = text.lower()
 
-    # 1. Non-Latin scripts
-    if any("\u0400" <= c <= "\u04ff" for c in lower):
+    # 1. Non-Latin scripts (require >= 2 script chars or >= 25% of letters so
+    # isolated symbols like α or a stray Cyrillic/CJK citation don't hijack English text)
+    letters = sum(1 for c in lower if c.isalpha())
+    ru_cnt = sum(1 for c in lower if "\u0400" <= c <= "\u04ff")
+    ko_cnt = sum(1 for c in lower if ("\uac00" <= c <= "\ud7af") or ("\u1100" <= c <= "\u11ff"))
+    ja_cnt = sum(1 for c in lower if ("\u3040" <= c <= "\u309f") or ("\u30a0" <= c <= "\u30ff"))
+    zh_cnt = sum(1 for c in lower if "\u4e00" <= c <= "\u9fff")
+    min_non_latin = max(2, int(letters * 0.25))
+    if ru_cnt and (ru_cnt >= min_non_latin or ru_cnt == letters):
         return "ru"
-    if any(("\uac00" <= c <= "\ud7af") or ("\u1100" <= c <= "\u11ff") for c in lower):
+    if ko_cnt and (ko_cnt >= min_non_latin or ko_cnt == letters):
         return "ko"
-    if any(("\u3040" <= c <= "\u309f") or ("\u30a0" <= c <= "\u30ff") for c in lower):
+    if ja_cnt and (ja_cnt >= min_non_latin or ja_cnt + zh_cnt == letters):
         return "ja"
-    if any("\u4e00" <= c <= "\u9fff" for c in lower):
+    if zh_cnt and (zh_cnt >= min_non_latin or zh_cnt == letters):
         return "zh"
 
-    # 2. Distinctive diacritics
-    if any(c in lower for c in "ñ¿¡"):
-        return "es"
-    if any(c in lower for c in "äöüß"):
-        return "de"
-    if any(c in lower for c in "œæëïù"):
-        return "fr"
-    if any(c in lower for c in "çãõ"):
-        return "pt"
-
-    # 3. Lexical indicators for Latin scripts
+    # 2. Lexical indicators first for Latin scripts so a single loanword diacritic
+    # (e.g. 'français' in French or 'Schrödinger' in English) does not misclassify.
     words = set(tokenize(lower))
     scores = {
         "pt": len(words & _PT_INDICATORS),
@@ -188,6 +188,20 @@ def detect_language(text: str, default: Optional[str] = None) -> Optional[str]:
         "it": len(words & _IT_INDICATORS),
     }
     best_lang, best_score = max(scores.items(), key=lambda x: x[1])
+    tied = [lang for lang, sc in scores.items() if sc == best_score]
+    if best_score > 0 and len(tied) == 1:
+        return best_lang
+
+    # 3. Distinctive diacritics for short phrases or lexical ties
+    if any(c in lower for c in "ñ¿¡"):
+        return "es"
+    if any(c in lower for c in "äöüß"):
+        return "de"
+    if any(c in lower for c in "œæëïù"):
+        return "fr"
+    if any(c in lower for c in "çãõ"):
+        return "pt"
+
     if best_score > 0:
         return best_lang
 
@@ -232,6 +246,46 @@ class BM25Index:
         self.corpus_lang: str = "pt"
         self.stemming = bool(stemming)
         self.stemmer_version = current_stemmer_version(self.stemming)
+        self._term_to_idx: Dict[str, int] = {}
+        self._term_pointers: np.ndarray = np.zeros(1, dtype=np.uint32)
+        self._postings_doc_ids: np.ndarray = np.empty(0, dtype=np.uint32)
+        self._postings_tf: np.ndarray = np.empty(0, dtype=np.float32)
+        self._doc_len_arr: np.ndarray = np.empty(0, dtype=np.float32)
+
+    def _compile_csr(self) -> None:
+        """Compile postings into contiguous NumPy CSR arrays for fast scoring."""
+        if self.n == 0 or not self.postings:
+            self._term_to_idx = {}
+            self._term_pointers = np.zeros(1, dtype=np.uint32)
+            self._postings_doc_ids = np.empty(0, dtype=np.uint32)
+            self._postings_tf = np.empty(0, dtype=np.float32)
+            self._doc_len_arr = np.asarray(self.doc_len, dtype=np.float32)
+            return
+
+        terms = list(self.postings.keys())
+        self._term_to_idx = {term: idx for idx, term in enumerate(terms)}
+        pointers = np.zeros(len(terms) + 1, dtype=np.uint32)
+        total = 0
+        for idx, term in enumerate(terms):
+            pointers[idx] = total
+            total += len(self.postings[term])
+        pointers[len(terms)] = total
+
+        doc_ids_arr = np.empty(total, dtype=np.uint32)
+        tf_arr = np.empty(total, dtype=np.float32)
+        offset = 0
+        for term in terms:
+            pairs = self.postings[term]
+            m = len(pairs)
+            if m:
+                doc_ids_arr[offset : offset + m] = [int(i) for i, _ in pairs]
+                tf_arr[offset : offset + m] = [float(tf) for _, tf in pairs]
+                offset += m
+
+        self._term_pointers = pointers
+        self._postings_doc_ids = doc_ids_arr
+        self._postings_tf = tf_arr
+        self._doc_len_arr = np.asarray(self.doc_len, dtype=np.float32)
 
     def build(self, doc_ids: Sequence[str], texts: Sequence[str]) -> None:
         self.doc_ids = list(doc_ids)
@@ -241,6 +295,7 @@ class BM25Index:
         self.n = len(self.doc_ids)
         if self.n == 0:
             self.avgdl = 0.0
+            self._compile_csr()
             return
 
         lang_counts: Dict[str, int] = {}
@@ -266,6 +321,7 @@ class BM25Index:
         else:
             self.corpus_lang = "pt"
         self.avgdl = sum(self.doc_len) / self.n
+        self._compile_csr()
 
     def _idf(self, term: str) -> float:
         df = self.df.get(term, 0)
@@ -274,26 +330,49 @@ class BM25Index:
     def score(self, query: str, top_k: int = 10) -> List[Tuple[str, float]]:
         if self.n == 0:
             return []
-        acc: Dict[int, float] = {}
-        default_lang = getattr(self, "corpus_lang", "pt")
-        lang = detect_language(query)
-        if lang is None and default_lang:
-            # Uncertain language means no language-specific filtering or stemming.
-            lang = None
+        if self.postings and len(self._term_to_idx) != len(self.postings):
+            self._compile_csr()
+
+        detected_lang = detect_language(query)
+        # Uncertain language never strips stopwords, but when stemming is enabled
+        # short queries without stopwords fall back to corpus_lang for stem alignment.
+        stop_lang = detected_lang
+        stem_lang = detected_lang or getattr(self, "corpus_lang", None)
+
+        scores = np.zeros(self.n, dtype=np.float64)
+        avgdl = self.avgdl or 1.0
+        has_hit = False
         for term in tokenize(query):
-            if lang is not None and term in _STOP_BY_LANG.get(lang, set()):
+            if stop_lang is not None and term in _STOP_BY_LANG.get(stop_lang, set()):
                 continue
-            if self.stemming and lang is not None:
-                term = stem_token(term, lang=lang)
-            if term not in self.postings:
+            if self.stemming and stem_lang is not None:
+                term = stem_token(term, lang=stem_lang)
+            tid = self._term_to_idx.get(term)
+            if tid is None:
                 continue
+            start = int(self._term_pointers[tid])
+            end = int(self._term_pointers[tid + 1])
+            if end <= start:
+                continue
+            has_hit = True
             idf = self._idf(term)
-            for doc_idx, tf in self.postings[term]:
-                dl = self.doc_len[doc_idx]
-                denom = tf + K1 * (1.0 - B + B * dl / (self.avgdl or 1.0))
-                acc[doc_idx] = acc.get(doc_idx, 0.0) + idf * (tf * (K1 + 1.0) / denom)
-        ranked = sorted(acc.items(), key=lambda x: x[1], reverse=True)[:top_k]
-        return [(self.doc_ids[i], float(s)) for i, s in ranked]
+            doc_indices = self._postings_doc_ids[start:end]
+            tfs = self._postings_tf[start:end]
+            dls = self._doc_len_arr[doc_indices]
+            denom = tfs + K1 * (1.0 - B + B * dls / avgdl)
+            contrib = idf * (tfs * (K1 + 1.0) / denom)
+            np.add.at(scores, doc_indices, contrib)
+
+        if not has_hit:
+            return []
+        nonzero = np.flatnonzero(scores > 0.0)
+        if len(nonzero) == 0:
+            return []
+        ranked = sorted(
+            ((int(i), float(scores[i])) for i in nonzero),
+            key=lambda x: (-x[1], self.doc_ids[x[0]]),
+        )[:top_k]
+        return [(self.doc_ids[i], s) for i, s in ranked]
 
     def expansion_terms(
         self,
@@ -369,4 +448,5 @@ class BM25Index:
         self.stemming = bool(payload.get("stemming", False))
         self.stemmer_version = payload.get("stemmer_version", "disabled")
         del payload
+        self._compile_csr()
         return True

@@ -28,6 +28,7 @@ logger = setup_logging()
 
 _rag_instance: BasinRAG | None = None
 _startup_error: str | None = None
+_startup_public_error: str | None = None
 _ws_hits: dict[tuple[str, str], deque[float]] = {}
 _ws_last_cleanup = 0.0
 _ws_active_connections = 0
@@ -230,7 +231,7 @@ class QueryResponse(BaseModel):
 
 def _get_rag() -> BasinRAG:
     if _rag_instance is None or not _rag_instance._loaded:
-        detail = _startup_error or "Nenhum snapshot compatível foi carregado"
+        detail = _startup_public_error or "Index not ready"
         raise HTTPException(status_code=503, detail=detail)
     return _rag_instance
 
@@ -243,20 +244,23 @@ async def _ws_cleanup_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _rag_instance, _startup_error, _ws_generation_limit
+    global _rag_instance, _startup_error, _startup_public_error, _ws_generation_limit
     BasinRAGConfig.load_environment()
     if not API_KEY and not _local_keyless_enabled():
         raise RuntimeError("BASINRAG_API_KEY é obrigatório fora do modo local_dev explícito")
     _startup_error = None
+    _startup_public_error = None
     try:
         _rag_instance = BasinRAG.create()
         if _rag_instance._loaded:
             _rag_instance.validate_query_dependencies()
         else:
             _startup_error = "Snapshot não encontrado; execute basinrag reindex"
+            _startup_public_error = _startup_error
     except Exception as exc:
         logger.exception("BasinRAG iniciado em estado não pronto")
         _startup_error = str(exc)
+        _startup_public_error = "Index not ready"
         config = BasinRAGConfig.from_env()
         _rag_instance = BasinRAG(config)
 
@@ -309,7 +313,7 @@ app.add_exception_handler(RateLimitExceeded, cast(Any, _rate_limit_exceeded_hand
 async def verify_api_key(request: Request, authorization: str | None = Header(default=None)) -> None:
     origin = request.headers.get("origin")
     if not _auth_valid(
-        request.client.host if request.client else None,
+        _http_rate_address(request),
         authorization,
         origin,
         None,
@@ -358,7 +362,7 @@ async def websocket_chat(websocket: WebSocket):
     client = _rate_client_ip(peer, websocket.headers.get("x-forwarded-for"))
     origin = websocket.headers.get("origin")
     if not _auth_valid(
-        peer,
+        client,
         websocket.headers.get("authorization"),
         origin,
         websocket.cookies.get("basinrag_session"),
@@ -390,54 +394,66 @@ async def websocket_chat(websocket: WebSocket):
         return message
 
     async def generate(request_data, request_id):
+        async def _run_generation():
+            live = _get_rag()
+            packet = await live.abrief(
+                request_data.query,
+                search_type=request_data.search_type,
+                top_k=request_data.top_k,
+            )
+            live = _get_rag()
+            budgeted_fn = getattr(live, "_budgeted_rag_prompts_with_refs", None)
+            included_refs: set[str] | None = None
+            if callable(budgeted_fn):
+                try:
+                    _, _, included_refs = budgeted_fn(packet, request_data.query)
+                except ValueError:
+                    included_refs = set()
+            refs = []
+            allowed_refs = set()
+            for index, ref_id in enumerate(packet.node_ids):
+                ref_key = str(ref_id)
+                if included_refs is not None and included_refs and ref_key not in included_refs:
+                    continue
+                if ref_id not in live.engine.graph:
+                    continue
+                node = live.engine.graph.nodes[ref_id]
+                metadata = node.get("metadata") or {}
+                source = str(node.get("source") or "")
+                allowed_refs.add(ref_key)
+                refs.append({
+                    "ref_id": ref_key,
+                    "source_label": Path(source).name if source else None,
+                    "page": metadata.get("page"),
+                    "role": "seed" if index < len(packet.hubs) else "context",
+                })
+            await websocket.send_json({
+                "type": "references", "request_id": request_id, "references": refs
+            })
+            answer = []
+            async for token in live.answer_stream(packet, request_data.query):
+                answer.append(token)
+            answer_text = "".join(answer)
+            cited = set(re.findall(r"\[ref:([^\]]+)\]", answer_text))
+            if cited - allowed_refs:
+                await websocket.send_json({
+                    "type": "error", "request_id": request_id, "code": "invalid_citation"
+                })
+                return
+            # Buffer until citations have been validated, then emit bounded
+            # chunks so clients never receive a citation the server rejects.
+            for offset in range(0, len(answer_text), 128):
+                await websocket.send_json({
+                    "type": "token", "request_id": request_id,
+                    "text": answer_text[offset:offset + 128],
+                })
+            await websocket.send_json({"type": "done", "request_id": request_id})
+
         try:
             assert _ws_generation_limit is not None
             async with _ws_generation_limit:
-                async with asyncio.timeout(WS_GENERATION_TIMEOUT_SECONDS):
-                    live = _get_rag()
-                    packet = await live.abrief(
-                        request_data.query,
-                        search_type=request_data.search_type,
-                        top_k=request_data.top_k,
-                    )
-                    live = _get_rag()
-                    refs = []
-                    allowed_refs = set()
-                    for index, ref_id in enumerate(packet.node_ids):
-                        if ref_id not in live.engine.graph:
-                            continue
-                        node = live.engine.graph.nodes[ref_id]
-                        metadata = node.get("metadata") or {}
-                        source = str(node.get("source") or "")
-                        allowed_refs.add(str(ref_id))
-                        refs.append({
-                            "ref_id": str(ref_id),
-                            "source_label": Path(source).name if source else None,
-                            "page": metadata.get("page"),
-                            "role": "seed" if index < len(packet.hubs) else "context",
-                        })
-                    await websocket.send_json({
-                        "type": "references", "request_id": request_id, "references": refs
-                    })
-                    answer = []
-                    async for token in live.answer_stream(packet, request_data.query):
-                        answer.append(token)
-                    answer_text = "".join(answer)
-                    cited = set(re.findall(r"\[ref:([^\]]+)\]", answer_text))
-                    if cited - allowed_refs:
-                        await websocket.send_json({
-                            "type": "error", "request_id": request_id, "code": "invalid_citation"
-                        })
-                        return
-                    # Buffer until citations have been validated, then emit bounded
-                    # chunks so clients never receive a citation the server rejects.
-                    for offset in range(0, len(answer_text), 128):
-                        await websocket.send_json({
-                            "type": "token", "request_id": request_id,
-                            "text": answer_text[offset:offset + 128],
-                        })
-                    await websocket.send_json({"type": "done", "request_id": request_id})
-        except TimeoutError:
+                await asyncio.wait_for(_run_generation(), timeout=WS_GENERATION_TIMEOUT_SECONDS)
+        except (TimeoutError, asyncio.TimeoutError):
             await websocket.send_json({"type": "error", "request_id": request_id, "code": "timeout"})
         except WebSocketDisconnect:
             raise

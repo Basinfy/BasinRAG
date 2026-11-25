@@ -187,9 +187,16 @@ class IntelligentQueryRouter:
             "電子を発見したのは誰ですか", "구리의 녹는점은 얼마입니까",
         ]
         local_examples = [
+            # PT / EN
             "neste parágrafo o que significa", "contexto imediato deste trecho",
             "in this section what does it say about", "passage about the method nearby",
             "ao redor desta menção qual é o argumento", "local context of this claim",
+            # ES / FR / DE / IT
+            "en este párrafo qué significa", "dans ce paragraphe que dit le texte",
+            "in diesem abschnitt was steht dort", "in questo paragrafo cosa dice il testo",
+            # RU / ZH / JA / KO
+            "в этом абзаце что говорится", "在这一段中提到了什么",
+            "この段落では何が述べられていますか", "이 단락에서 무엇을 말합니까",
         ]
         def encode_examples(examples):
             prompts = [f"{self.query_prompt}{item}" if self.query_prompt else item for item in examples]

@@ -121,11 +121,13 @@ def generate_metadata_yaml(model_name: str, results_list: List[Dict[str, Any]]) 
 
 
 def main():
+    from .. import __version__
+
     parser = argparse.ArgumentParser(description="Generate mteb_metadata.md according to huggingface.co/blog/mteb")
     parser.add_argument(
         "results_dir",
         nargs="?",
-        default="results/mteb/results/Basinfy__BasinRAG/1.0.3",
+        default=f"results/mteb/results/Basinfy__BasinRAG/{__version__}",
         help="Caminho para o diretório contendo os JSONs das tarefas (ex: SciFact.json)",
     )
     parser.add_argument(

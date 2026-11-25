@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -14,6 +15,7 @@ from .fusion import (
     LONGDOC_CANDIDATE_K_MULT,
     LONGDOC_UNION_BM25_DOCS,
     apply_hop_prior,
+    diversify_by_document,
     index_is_flat,
     multi_signal_drf,
     rank_documents_first_chunk,
@@ -23,7 +25,7 @@ from .fusion import (
     unique_document_membership,
     weighted_rrf,
 )
-from .local_search import TopologicalLocalSearch
+from .local_search import TopologicalLocalSearch, compute_hub_threshold
 
 
 def union_bm25_hits(
@@ -90,6 +92,9 @@ class HybridSearch:
 
         expanded: List[str] = []
         seen: Set[str] = set(seeds)
+        seed_set = set(seeds)
+        hub_threshold = compute_hub_threshold(self.engine.graph)
+        max_branching = max(5, int(math.isqrt(max(1, self.engine.graph.number_of_nodes()))))
 
         def _add(nid: str) -> bool:
             if nid in seen or nid not in self.engine.graph:
@@ -103,10 +108,16 @@ class HybridSearch:
             for _ in range(max(0, sequential_radius)):
                 nxt: Set[str] = set()
                 for nid in frontier:
+                    if nid not in seed_set and self.engine.graph.degree(nid) >= hub_threshold:
+                        continue
+                    branched = 0
                     for nbr in self.local_search._neighbors_of_type(nid, "sequential"):
                         if _add(nbr):
                             return expanded
                         nxt.add(nbr)
+                        branched += 1
+                        if branched >= max_branching:
+                            break
                 frontier = nxt
 
         for seed in seeds:
@@ -119,10 +130,16 @@ class HybridSearch:
 
         fringe_src = list(seeds) + list(expanded)
         for nid in fringe_src:
+            if nid not in seed_set and self.engine.graph.degree(nid) >= hub_threshold:
+                continue
             for edge_type in ("virtual-edge", "contains", "import"):
+                branched = 0
                 for nbr in self.local_search._neighbors_of_type(nid, edge_type):
                     if _add(nbr):
                         return expanded
+                    branched += 1
+                    if branched >= max_branching:
+                        break
 
         return expanded
 
@@ -182,6 +199,12 @@ class HybridSearch:
             return hits
 
         long_doc = not index_is_flat(self.engine)
+        # Flat 1:1 graphs without structural edges (e.g. SciFact) must remain strictly
+        # invariant to topology flags so negative controls cannot deviate artificially.
+        if not long_doc and self.engine.graph.number_of_edges() == 0:
+            use_topo_channel = False
+            use_hop_prior = False
+            use_multi_signal_drf = False
         # Topo channel is a no-op on flat corpora (SciFact control).
         if use_topo_channel and not long_doc:
             use_topo_channel = False
@@ -284,18 +307,21 @@ class HybridSearch:
 
         order = ranked_ids(scores, len(scores))
         if long_doc:
-            # Unique-document ranking over the full RRF pool. Production then
-            # rescues BM25-only papers and cuts to top_k *docs*. Ceiling study
-            # (`document_pool=True`) skips rescue/cut so an oracle can reorder
-            # the candidate papers that actually exist before diversify.
-            doc_reps = rank_documents_first_chunk(
-                self.engine, order, scores, max_docs=max_docs if document_pool else None
-            )
             if document_pool:
-                order = doc_reps
+                # Ceiling study (`document_pool=True`) returns 1 representative per
+                # unique document over the full RRF pool without rescue or top_k cut.
+                order = rank_documents_first_chunk(
+                    self.engine, order, scores, max_docs=max_docs
+                )
             else:
+                # Production long-doc ranking orders unique documents first by max
+                # chunk score, then round-robins additional chunks when top_k
+                # exceeds the number of distinct documents (including single-doc).
+                diversified = diversify_by_document(
+                    self.engine, order, scores, max(top_k, len(order))
+                )
                 order = rescue_lexical_documents(
-                    self.engine, doc_reps, bm25_ids, semantic_ids, top_k
+                    self.engine, diversified, bm25_ids, semantic_ids, top_k
                 )
         else:
             order = order[:top_k]

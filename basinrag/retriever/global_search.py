@@ -1,18 +1,29 @@
 import hashlib
+import threading
 import numpy as np
 from typing import Any, Dict, List, Optional
 from ..core.topology import BasinTopologyEngine
+
+_MAX_L3_CACHE = 2048
 
 
 class TopologicalGlobalSearch:
     """Map-reduce over basins ranked by L3 (fallback: attractor embedding)."""
 
-    def __init__(self, engine: BasinTopologyEngine, encoder: Optional[Any] = None, *, encoder_revision: str = "unresolved", query_prompt: str = ""):
+    def __init__(
+        self,
+        engine: BasinTopologyEngine,
+        encoder: Optional[Any] = None,
+        *,
+        encoder_revision: str = "unresolved",
+        query_prompt: str = "",
+    ):
         self.engine = engine
         self.encoder = encoder
         self.encoder_revision = encoder_revision
         self.query_prompt = query_prompt
         self._l3_cache: Dict[tuple[str, str, str], np.ndarray] = {}
+        self._cache_lock = threading.RLock()
 
     def _l3_embeddings(self, texts: List[str]) -> Dict[str, np.ndarray]:
         if not texts or self.encoder is None:
@@ -20,12 +31,15 @@ class TopologicalGlobalSearch:
         build_id = getattr(self.engine, "build_id", "")
         text_hashes = {
             text: hashlib.sha256(text.encode("utf-8")).hexdigest()
-            for text in set(texts) if text
+            for text in set(texts)
+            if text
         }
-        missing = [
-            text for text, digest in text_hashes.items()
-            if (build_id, self.encoder_revision, digest) not in self._l3_cache
-        ]
+        with self._cache_lock:
+            missing = [
+                text
+                for text, digest in text_hashes.items()
+                if (build_id, self.encoder_revision, digest) not in self._l3_cache
+            ]
         if missing:
             vectors = np.asarray(
                 self.encoder.encode(missing, normalize_embeddings=True, show_progress_bar=False),
@@ -33,14 +47,19 @@ class TopologicalGlobalSearch:
             )
             if vectors.ndim == 1:
                 vectors = vectors.reshape(1, -1)
-            for text, vector in zip(missing, vectors):
-                vector = vector / (np.linalg.norm(vector) + 1e-10)
-                digest = text_hashes[text]
-                self._l3_cache[(build_id, self.encoder_revision, digest)] = vector
-        return {
-            text: self._l3_cache[(build_id, self.encoder_revision, text_hashes[text])]
-            for text in text_hashes
-        }
+            with self._cache_lock:
+                for text, vector in zip(missing, vectors):
+                    vector = vector / (np.linalg.norm(vector) + 1e-10)
+                    digest = text_hashes[text]
+                    if len(self._l3_cache) >= _MAX_L3_CACHE:
+                        self._l3_cache.pop(next(iter(self._l3_cache)))
+                    self._l3_cache[(build_id, self.encoder_revision, digest)] = vector
+        with self._cache_lock:
+            return {
+                text: self._l3_cache[(build_id, self.encoder_revision, text_hashes[text])]
+                for text in text_hashes
+                if (build_id, self.encoder_revision, text_hashes[text]) in self._l3_cache
+            }
 
     def search_structured(
         self,
@@ -116,15 +135,17 @@ class TopologicalGlobalSearch:
             hubs: List[str] = []
             neighbors: List[str] = []
             ids: List[str] = []
-            for node_score, hops, node_id, text in ranked_nodes[:max_nodes_per_basin]:
+            for _node_score, _hops, node_id, text in ranked_nodes[:max_nodes_per_basin]:
                 ids.append(node_id)
                 hubs.append(text)
-            results.append({
-                "basin_id": basin_id,
-                "score": score,
-                "l3": l3_summary,
-                "hubs": hubs,
-                "neighbors": neighbors,
-                "node_ids": ids,
-            })
+            results.append(
+                {
+                    "basin_id": basin_id,
+                    "score": score,
+                    "l3": l3_summary,
+                    "hubs": hubs,
+                    "neighbors": neighbors,
+                    "node_ids": ids,
+                }
+            )
         return results

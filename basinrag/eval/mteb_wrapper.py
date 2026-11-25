@@ -45,7 +45,7 @@ class BasinRAGMTEBWrapper:
         self.max_queries = max_queries
         self.force_reindex = force_reindex
         self.title_boost = max(1, int(title_boost))
-        if ranking_mode not in {"hybrid_rrf", "experimental_topology"}:
+        if ranking_mode not in {"hybrid_rrf", "experimental_topology", "hybrid_topo_rrf"}:
             raise ValueError(f"Unsupported MTEB ranking mode: {ranking_mode}")
         self.ranking_mode = ranking_mode
         self.use_hop_prior = bool(use_hop_prior)
@@ -60,12 +60,15 @@ class BasinRAGMTEBWrapper:
     def effective_ranking_parameters(self) -> Dict[str, Any]:
         """Return the topology/ranking switches that this wrapper will actually use."""
         experimental = self.ranking_mode == "experimental_topology"
+        topo_rrf = self.ranking_mode == "hybrid_topo_rrf"
         return {
             "ranking_mode": self.ranking_mode,
-            "use_hop_prior": self.use_hop_prior,
+            "use_hop_prior": self.use_hop_prior and experimental,
             "use_multi_signal_drf": experimental,
             # The published RRF baseline must not change candidates through graph walks.
             "expand_graph": experimental and not self._is_flat_index,
+            "use_topo_channel": topo_rrf and not self._is_flat_index,
+            "topo_channel_beta": 0.15 if topo_rrf else 0.0,
         }
 
     def index(
@@ -261,6 +264,12 @@ class BasinRAGMTEBWrapper:
                     ],
                     use_confidence_gate=False,
                     expand_graph=self.effective_ranking_parameters["expand_graph"],
+                    use_topo_channel=self.effective_ranking_parameters.get(
+                        "use_topo_channel", False
+                    ),
+                    topo_channel_beta=self.effective_ranking_parameters.get(
+                        "topo_channel_beta", 0.0
+                    ),
                 )
 
             if not ranked_nodes:
@@ -320,7 +329,16 @@ class BasinRAGMTEBWrapper:
     def mteb_model_meta(self) -> ModelMeta:
         from .. import __version__
         encoder_name = getattr(self.rag.config, "encoder_model", "BAAI/bge-base-en-v1.5")
-        embed_dim = 768 if "base" in encoder_name else 384
+        lower_name = str(encoder_name or "").lower()
+        embed_dim = 1024 if ("m3" in lower_name or "large" in lower_name) else (768 if "base" in lower_name else 384)
+        ingestor = getattr(self.rag, "_ingestor", None)
+        encoder = getattr(ingestor, "encoder", None) if ingestor is not None else None
+        dim_fn = getattr(encoder, "get_sentence_embedding_dimension", None) if encoder is not None else None
+        if callable(dim_fn):
+            try:
+                embed_dim = int(dim_fn())
+            except Exception:
+                pass
         reranker_name = getattr(self.rag.config, "reranker_model", "") or ""
         n_params = 110_000_000 if embed_dim == 768 else 33_000_000
         if "bge-reranker-v2-m3" in reranker_name:

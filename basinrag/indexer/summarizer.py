@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import re
 import json
@@ -95,7 +96,7 @@ class BasinSummarizer:
 
     def _read_cache(self, build_id: str, basin_id: str, fingerprint: str):
         try:
-            with self._connect() as connection:
+            with contextlib.closing(self._connect()) as connection, connection:
                 row = connection.execute(
                     "SELECT status, summary, attempts, retry_after FROM l3_summary "
                     "WHERE build_id=? AND basin_id=? AND fingerprint=?",
@@ -108,7 +109,7 @@ class BasinSummarizer:
 
     def _write_cache(self, build_id, basin_id, fingerprint, status, summary, attempts, retry_after):
         try:
-            with self._connect() as connection:
+            with contextlib.closing(self._connect()) as connection, connection:
                 connection.execute(
                     "INSERT INTO l3_summary VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(build_id, basin_id, fingerprint) DO UPDATE SET "

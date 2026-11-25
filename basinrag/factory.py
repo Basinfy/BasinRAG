@@ -57,6 +57,8 @@ class BasinRAGConfig:
     query_prompt: str = QUERY_PROMPT
     use_rerank: bool = False
     ranking_mode: RankingMode = "hybrid_rrf"
+    expand_graph: bool = False
+    topo_channel_beta: float = 0.15
     enable_background_l3: bool = False
     allow_remote_l3_egress: bool = False
 
@@ -95,6 +97,8 @@ class BasinRAGConfig:
             "use_rerank": os.getenv("BASINRAG_USE_RERANK"),
             "bm25_stemming": os.getenv("BASINRAG_BM25_STEMMING"),
             "ranking_mode": os.getenv("BASINRAG_RANKING_MODE"),
+            "expand_graph": os.getenv("BASINRAG_EXPAND_GRAPH"),
+            "topo_channel_beta": os.getenv("BASINRAG_TOPO_CHANNEL_BETA"),
             "enable_background_l3": os.getenv("BASINRAG_ENABLE_BACKGROUND_L3"),
             "allow_remote_l3_egress": os.getenv("BASINRAG_ALLOW_REMOTE_L3_EGRESS"),
             "query_prompt": os.getenv("BASINRAG_QUERY_PROMPT"),
@@ -114,12 +118,14 @@ class BasinRAGConfig:
             if value not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
                 raise ValueError("BASINRAG_USE_RERANK must be a boolean value")
             values["use_rerank"] = value in {"1", "true", "yes", "on"}
-        for key in ("enable_background_l3", "allow_remote_l3_egress", "bm25_stemming"):
+        for key in ("enable_background_l3", "allow_remote_l3_egress", "bm25_stemming", "expand_graph"):
             if key in values:
                 value = values[key].strip().lower()
                 if value not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
                     raise ValueError(f"{key} must be a boolean value")
                 values[key] = value in {"1", "true", "yes", "on"}
+        if "topo_channel_beta" in values:
+            values["topo_channel_beta"] = float(values["topo_channel_beta"])
         values.update(overrides)
         return cls(**values)
 
@@ -164,8 +170,12 @@ class BasinRAGConfig:
             raise ValueError("chunk_overlap_tokens requires chunk_size_tokens")
         if not 0.0 <= self.min_confidence <= 1.0:
             raise ValueError("min_confidence must be between 0 and 1")
-        if self.ranking_mode not in {"hybrid_rrf", "experimental_topology"}:
-            raise ValueError("ranking_mode must be 'hybrid_rrf' or 'experimental_topology'")
+        if self.ranking_mode not in {"hybrid_rrf", "experimental_topology", "hybrid_topo_rrf"}:
+            raise ValueError(
+                "ranking_mode must be 'hybrid_rrf', 'experimental_topology', or 'hybrid_topo_rrf'"
+            )
+        if not 0.0 <= float(self.topo_channel_beta) <= 0.3:
+            raise ValueError("topo_channel_beta must be in [0, 0.3]")
         if self.allow_remote_l3_egress and not self.enable_background_l3:
             raise ValueError("allow_remote_l3_egress requires enable_background_l3=True")
 
@@ -191,6 +201,7 @@ class BasinRAG:
         self.retriever: Optional[BasinRAGRetriever] = None
         self._loaded = False
         self._inference_semaphore: Optional[asyncio.Semaphore] = None
+        self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
         self._snapshot_lock = threading.RLock()
 
     @property
@@ -291,13 +302,16 @@ class BasinRAG:
                 "A revisão do encoder está ausente ou unresolved; execute reindex "
                 "em um destino novo."
             )
-        actual_revision = self.config.encoder_revision or getattr(self.ingestor, "model_revision", None)
+        ingestor = self._ingestor
+        actual_revision = self.config.encoder_revision or (
+            getattr(ingestor, "model_revision", None) if ingestor is not None else None
+        )
         if actual_revision not in unresolved and actual_revision != stored_revision:
             raise ValueError(
                 "A revisão do encoder difere do manifesto do snapshot; execute reindex "
                 "em um destino novo."
             )
-        tokenizer = getattr(getattr(self.ingestor, "splitter", None), "tokenizer", None)
+        tokenizer = getattr(getattr(ingestor, "splitter", None), "tokenizer", None)
         current_tokenizer = getattr(tokenizer, "name_or_path", None) or self.config.encoder_model
         stored_tokenizer = metadata.get("tokenizer")
         if stored_tokenizer and stored_tokenizer != current_tokenizer:
@@ -316,7 +330,10 @@ class BasinRAG:
                 "A revisão do tokenizer difere do manifesto; execute reindex em um destino novo."
             )
         stored_ranking = metadata.get("ranking_mode") or "hybrid_rrf"
-        if stored_ranking != self.config.ranking_mode:
+        compatible_rrf = {"hybrid_rrf", "hybrid_topo_rrf"}
+        if stored_ranking != self.config.ranking_mode and not (
+            stored_ranking in compatible_rrf and self.config.ranking_mode in compatible_rrf
+        ):
             raise ValueError(
                 "O ranking_mode do snapshot difere da configuração; execute reindex "
                 "em um destino novo."
@@ -404,9 +421,10 @@ class BasinRAG:
         return self.ingest(docs_path) > 0
 
     def _ensure_llm(self):
-        if self.llm is None:
-            self.llm = UniversalLLM(self.config.provider, self.config.model_name)
-        return self.llm
+        with self._snapshot_lock:
+            if self.llm is None:
+                self.llm = UniversalLLM(self.config.provider, self.config.model_name)
+            return self.llm
 
     def _attach_bm25(self, engine=None) -> None:
         engine = engine or self.engine
@@ -985,8 +1003,10 @@ class BasinRAG:
             spool.close()
 
     def _get_semaphore(self) -> asyncio.Semaphore:
-        if self._inference_semaphore is None:
+        loop = asyncio.get_running_loop()
+        if self._inference_semaphore is None or self._semaphore_loop is not loop:
             self._inference_semaphore = asyncio.Semaphore(2)
+            self._semaphore_loop = loop
         return self._inference_semaphore
 
     def query(
@@ -1044,6 +1064,8 @@ class BasinRAG:
                 query_prompt=self.config.query_prompt,
                 use_rerank=self.config.use_rerank,
                 ranking_mode=self.config.ranking_mode,
+                expand_graph=self.config.expand_graph,
+                topo_channel_beta=self.config.topo_channel_beta,
             )
         if search_type is not None or top_k is not None:
             self.retriever.configure(
@@ -1106,48 +1128,99 @@ class BasinRAG:
         async for token in self._ensure_llm().chat_stream(sys_prompt, user_prompt):
             yield token
 
-    def _budgeted_rag_prompts(self, packet, question: str, system_prompt: Optional[str] = None):
-        """Fit instructions, question, evidence, headers, and output reserve together."""
+    def _budgeted_rag_prompts_with_refs(
+        self, packet, question: str, system_prompt: Optional[str] = None
+    ) -> tuple[str, str, set[str]]:
+        """Two-pass token-budget packing returning prompts and included ref_ids."""
+        from .retriever.briefing import truncate_to_token_budget
+
         llm = self._ensure_llm()
         input_budget = self.config.context_window_tokens - self.config.generation_reserve_tokens
-        selected: dict[str, list[str]] = {"Hubs": [], "Neighbors": [], "Satellites": []}
+        selected: dict[str, list[tuple[Optional[str], str]]] = {
+            "Hubs": [], "Neighbors": [], "Satellites": [],
+        }
 
-        def context_text():
+        def context_text() -> str:
             blocks = []
             for label in ("Hubs", "Neighbors", "Satellites"):
-                values = selected[label]
+                values = [entry for _, entry in selected[label]]
                 if values:
                     blocks.append(f"[{label}]\n" + "\n\n".join(values))
             return "\n\n".join(blocks)
 
-        def prompts():
+        def prompts() -> tuple[str, str]:
             return build_rag_prompts(context_text(), question, system_prompt)
 
         sys_prompt, user_prompt = prompts()
-        if llm.count_tokens(sys_prompt + "\n" + user_prompt) > input_budget:
+        base_tokens = llm.count_tokens(sys_prompt + "\n" + user_prompt)
+        if base_tokens > input_budget:
             raise ValueError("Instruções e pergunta excedem o orçamento de entrada do modelo.")
 
-        evidence: dict[str, list[str]] = {"Hubs": [], "Neighbors": [], "Satellites": []}
+        evidence: dict[str, list[tuple[Optional[str], str]]] = {
+            "Hubs": [], "Neighbors": [], "Satellites": [],
+        }
         for index, text in enumerate(packet.hubs):
-            reference = packet.node_ids[index] if index < len(packet.node_ids) else ""
-            evidence["Hubs"].append(f"[ref:{reference}] {text}" if reference else text)
+            reference = packet.node_ids[index] if index < len(packet.node_ids) else None
+            formatted = f"[ref:{reference}] {text}" if reference else text
+            evidence["Hubs"].append((str(reference) if reference else None, formatted))
         for index, text in enumerate(packet.neighbors):
             node_index = len(packet.hubs) + index
-            reference = packet.node_ids[node_index] if node_index < len(packet.node_ids) else ""
-            evidence["Neighbors"].append(f"[ref:{reference}] {text}" if reference else text)
-        evidence["Satellites"] = packet.satellites[:4]
+            reference = packet.node_ids[node_index] if node_index < len(packet.node_ids) else None
+            formatted = f"[ref:{reference}] {text}" if reference else text
+            evidence["Neighbors"].append((str(reference) if reference else None, formatted))
+        for sat in packet.satellites[:4]:
+            evidence["Satellites"].append((None, str(sat or "")[:400].rstrip()))
+
+        remaining = max(0, input_budget - base_tokens)
+        section_reserve = 6  # '[Hubs]\n' overhead guard for first-item measurement
         for label in ("Hubs", "Neighbors", "Satellites"):
-            for value in evidence[label]:
+            section_started = False
+            for ref_id, value in evidence[label]:
                 item = str(value or "").strip()
                 if not item:
                     continue
-                if label == "Satellites":
-                    item = item[:400].rstrip()
-                selected[label].append(item)
-                trial_sys, trial_user = prompts()
-                if llm.count_tokens(trial_sys + "\n" + trial_user) > input_budget:
+                overhead = (section_reserve if not section_started else 2)
+                cost = llm.count_tokens(item) + overhead
+                if cost <= remaining:
+                    selected[label].append((ref_id, item))
+                    remaining -= cost
+                    section_started = True
+                    continue
+                # Try fitting a truncated hub/neighbor when no section item fit yet
+                avail_for_item = remaining - overhead
+                if avail_for_item >= 16:
+                    trimmed = truncate_to_token_budget(item, avail_for_item, llm.count_tokens)
+                    if trimmed.strip():
+                        selected[label].append((ref_id, trimmed))
+                        remaining -= (llm.count_tokens(trimmed) + overhead)
+                        section_started = True
+                break
+
+        # Pass 2: verify exact serialized prompt cost and trim tail if separator jitter exceeded budget
+        sys_prompt, user_prompt = prompts()
+        while llm.count_tokens(sys_prompt + "\n" + user_prompt) > input_budget:
+            popped = False
+            for label in ("Satellites", "Neighbors", "Hubs"):
+                if selected[label]:
                     selected[label].pop()
+                    popped = True
                     break
-                sys_prompt, user_prompt = trial_sys, trial_user
+            if not popped:
+                break
+            sys_prompt, user_prompt = prompts()
+
+        allowed_refs = {
+            ref_id
+            for label in ("Hubs", "Neighbors")
+            for ref_id, _ in selected[label]
+            if ref_id
+        }
+        return sys_prompt, user_prompt, allowed_refs
+
+    def _budgeted_rag_prompts(self, packet, question: str, system_prompt: Optional[str] = None):
+        """Fit instructions, question, evidence, headers, and output reserve together."""
+        sys_prompt, user_prompt, _ = self._budgeted_rag_prompts_with_refs(
+            packet, question, system_prompt
+        )
         return sys_prompt, user_prompt
 

@@ -19,7 +19,7 @@ from collections import defaultdict
 
 from ..factory import BasinRAG
 from ..logging_config import setup_logging
-from .swebench import SWEBenchEvaluator, SWEBenchInstance, CodeRepoIngestor
+from .swebench import SWEBenchEvaluator, SWEBenchInstance, CodeRepoIngestor, _normalise_repo_path
 from .graphrag_baseline import GraphRAGBaseline
 
 logger = setup_logging()
@@ -177,123 +177,131 @@ class ComparativeBenchmarker:
 
                 # 2. Constrói Índice BasinRAG
                 t0_basin = time.perf_counter()
-                rag = BasinRAG.create(storage_dir=f".basinrag/eval_temp_{first.repo.replace('/', '_')}")
-                CodeRepoIngestor.ingest_codebase(rag, repo_dir)
-                basin_build_time = time.perf_counter() - t0_basin
-                metrics["basinrag"]["build_times_s"].append(basin_build_time)
-                logger.info(f"[BasinRAG] Grafo de Bacias Topológicas construído em {basin_build_time:.2f}s")
+                rag = BasinRAG.create(
+                    load_existing_index=False,
+                    storage_dir=f".basinrag/eval_temp_{first.repo.replace('/', '_')}",
+                )
+                try:
+                    CodeRepoIngestor.ingest_codebase(rag, repo_dir)
+                    basin_build_time = time.perf_counter() - t0_basin
+                    metrics["basinrag"]["build_times_s"].append(basin_build_time)
+                    logger.info(f"[BasinRAG] Grafo de Bacias Topológicas construído em {basin_build_time:.2f}s")
 
-                # 3. Constrói Índice GraphRAG
-                t0_graph = time.perf_counter()
-                graphrag = GraphRAGBaseline()
-                graphrag.build_graph(corpus_dict)
-                graph_build_time = time.perf_counter() - t0_graph
-                metrics["graphrag"]["build_times_s"].append(graph_build_time)
-                logger.info(f"[GraphRAG] Grafo de Conhecimento Entidades construído em {graph_build_time:.2f}s")
+                    # 3. Constrói Índice GraphRAG
+                    t0_graph = time.perf_counter()
+                    graphrag = GraphRAGBaseline()
+                    graphrag.build_graph(corpus_dict)
+                    graph_build_time = time.perf_counter() - t0_graph
+                    metrics["graphrag"]["build_times_s"].append(graph_build_time)
+                    logger.info(f"[GraphRAG] Grafo de Conhecimento Entidades construído em {graph_build_time:.2f}s")
 
-                # 4. Avalia instâncias da issue no mesmo repositório
-                for inst in group:
-                    gt_files = inst.ground_truth_files
-                    if not gt_files:
-                        continue
+                    # 4. Avalia instâncias da issue no mesmo repositório
+                    for inst in group:
+                        gt_files = inst.ground_truth_files
+                        if not gt_files:
+                            continue
 
-                    total_evaluated += 1
+                        norm_gt = {_normalise_repo_path(gt) for gt in gt_files if _normalise_repo_path(gt)}
+                        if not norm_gt:
+                            continue
 
-                    # Helper para checar match com Ground Truth
-                    def matches_gt(file_path: str) -> bool:
-                        return any(
-                            file_path == gt or gt.endswith(file_path) or file_path.endswith(gt)
-                            for gt in gt_files
-                        )
+                        total_evaluated += 1
 
-                    # --- Query no BasinRAG ---
-                    t0_q_basin = time.perf_counter()
-                    basin_docs = rag.query(inst.problem_statement, search_type="hybrid", top_k=max(20, top_k))
-                    basin_latency = (time.perf_counter() - t0_q_basin) * 1000.0
-                    metrics["basinrag"]["latencies_ms"].append(basin_latency)
+                        def matches_gt(file_path: str) -> bool:
+                            norm = _normalise_repo_path(file_path)
+                            return bool(norm) and norm in norm_gt
 
-                    basin_files = []
-                    for doc in basin_docs:
-                        raw_path = doc.metadata.get("file_path") or doc.metadata.get("source") or ""
-                        norm_path = str(raw_path).replace("\\", "/").strip()
-                        if norm_path and norm_path not in basin_files:
-                            basin_files.append(norm_path)
+                        # --- Query no BasinRAG ---
+                        t0_q_basin = time.perf_counter()
+                        basin_docs = rag.query(inst.problem_statement, search_type="hybrid", top_k=max(20, top_k))
+                        basin_latency = (time.perf_counter() - t0_q_basin) * 1000.0
+                        metrics["basinrag"]["latencies_ms"].append(basin_latency)
 
-                    basin_hit1 = any(matches_gt(f) for f in basin_files[:1])
-                    basin_hit5 = any(matches_gt(f) for f in basin_files[:5])
-                    basin_hit10 = any(matches_gt(f) for f in basin_files[:10])
-                    basin_recall = sum(
-                        any(matches_gt(path) for path in basin_files[:top_k]) for _gt in gt_files
-                    ) / float(len(gt_files))
-                    basin_mrr = 0.0
-                    for rank, file_path in enumerate(basin_files[:top_k], 1):
-                        if matches_gt(file_path):
-                            basin_mrr = 1.0 / rank
-                            break
+                        basin_files = []
+                        for doc in basin_docs:
+                            raw_path = doc.metadata.get("file_path") or doc.metadata.get("source") or ""
+                            norm_path = _normalise_repo_path(str(raw_path))
+                            if norm_path and norm_path not in basin_files:
+                                basin_files.append(norm_path)
 
-                    if basin_hit1: metrics["basinrag"]["hit@1"] += 1
-                    if basin_hit5: metrics["basinrag"]["hit@5"] += 1
-                    if basin_hit10: metrics["basinrag"]["hit@10"] += 1
-                    metrics["basinrag"]["total_recall"] += basin_recall
-                    metrics["basinrag"]["total_mrr"] += basin_mrr
+                        basin_hit1 = any(matches_gt(f) for f in basin_files[:1])
+                        basin_hit5 = any(matches_gt(f) for f in basin_files[:5])
+                        basin_hit10 = any(matches_gt(f) for f in basin_files[:10])
+                        basin_top = set(basin_files[:top_k])
+                        basin_recall = sum(1 for gt in norm_gt if gt in basin_top) / float(len(norm_gt))
+                        basin_mrr = 0.0
+                        for rank, file_path in enumerate(basin_files[:top_k], 1):
+                            if matches_gt(file_path):
+                                basin_mrr = 1.0 / rank
+                                break
 
-                    # --- Query no GraphRAG ---
-                    t0_q_graph = time.perf_counter()
-                    graph_ranked_chunks = graphrag.search_single(inst.problem_statement, top_k=top_k * 5)
-                    graph_latency = (time.perf_counter() - t0_q_graph) * 1000.0
-                    metrics["graphrag"]["latencies_ms"].append(graph_latency)
+                        if basin_hit1: metrics["basinrag"]["hit@1"] += 1
+                        if basin_hit5: metrics["basinrag"]["hit@5"] += 1
+                        if basin_hit10: metrics["basinrag"]["hit@10"] += 1
+                        metrics["basinrag"]["total_recall"] += basin_recall
+                        metrics["basinrag"]["total_mrr"] += basin_mrr
 
-                    graph_files = []
-                    for chunk_id, _score in graph_ranked_chunks:
-                        file_path = chunk_to_file.get(chunk_id, "")
-                        if file_path and file_path not in graph_files:
-                            graph_files.append(file_path)
+                        # --- Query no GraphRAG ---
+                        t0_q_graph = time.perf_counter()
+                        graph_ranked_chunks = graphrag.search_single(inst.problem_statement, top_k=top_k * 5)
+                        graph_latency = (time.perf_counter() - t0_q_graph) * 1000.0
+                        metrics["graphrag"]["latencies_ms"].append(graph_latency)
 
-                    graph_hit1 = any(matches_gt(f) for f in graph_files[:1])
-                    graph_hit5 = any(matches_gt(f) for f in graph_files[:5])
-                    graph_hit10 = any(matches_gt(f) for f in graph_files[:10])
-                    graph_recall = sum(
-                        any(matches_gt(path) for path in graph_files[:top_k]) for _gt in gt_files
-                    ) / float(len(gt_files))
-                    graph_mrr = 0.0
-                    for rank, file_path in enumerate(graph_files[:top_k], 1):
-                        if matches_gt(file_path):
-                            graph_mrr = 1.0 / rank
-                            break
+                        graph_files = []
+                        for chunk_id, _score in graph_ranked_chunks:
+                            file_path = _normalise_repo_path(chunk_to_file.get(chunk_id, ""))
+                            if file_path and file_path not in graph_files:
+                                graph_files.append(file_path)
 
-                    if graph_hit1: metrics["graphrag"]["hit@1"] += 1
-                    if graph_hit5: metrics["graphrag"]["hit@5"] += 1
-                    if graph_hit10: metrics["graphrag"]["hit@10"] += 1
-                    metrics["graphrag"]["total_recall"] += graph_recall
-                    metrics["graphrag"]["total_mrr"] += graph_mrr
+                        graph_hit1 = any(matches_gt(f) for f in graph_files[:1])
+                        graph_hit5 = any(matches_gt(f) for f in graph_files[:5])
+                        graph_hit10 = any(matches_gt(f) for f in graph_files[:10])
+                        graph_top = set(graph_files[:top_k])
+                        graph_recall = sum(1 for gt in norm_gt if gt in graph_top) / float(len(norm_gt))
+                        graph_mrr = 0.0
+                        for rank, file_path in enumerate(graph_files[:top_k], 1):
+                            if matches_gt(file_path):
+                                graph_mrr = 1.0 / rank
+                                break
 
-                    record = {
-                        "instance_id": inst.instance_id,
-                        "repo": inst.repo,
-                        "ground_truth": list(gt_files),
-                        "basinrag": {
-                            "hit@1": basin_hit1, "hit@5": basin_hit5, "hit@10": basin_hit10,
-                            "recall": basin_recall, "mrr": basin_mrr, "latency_ms": basin_latency,
-                            "top3_files": basin_files[:3]
-                        },
-                        "graphrag": {
-                            "hit@1": graph_hit1, "hit@5": graph_hit5, "hit@10": graph_hit10,
-                            "recall": graph_recall, "mrr": graph_mrr, "latency_ms": graph_latency,
-                            "top3_files": graph_files[:3]
+                        if graph_hit1: metrics["graphrag"]["hit@1"] += 1
+                        if graph_hit5: metrics["graphrag"]["hit@5"] += 1
+                        if graph_hit10: metrics["graphrag"]["hit@10"] += 1
+                        metrics["graphrag"]["total_recall"] += graph_recall
+                        metrics["graphrag"]["total_mrr"] += graph_mrr
+
+                        record = {
+                            "instance_id": inst.instance_id,
+                            "repo": inst.repo,
+                            "ground_truth": list(gt_files),
+                            "basinrag": {
+                                "hit@1": basin_hit1, "hit@5": basin_hit5, "hit@10": basin_hit10,
+                                "recall": basin_recall, "mrr": basin_mrr, "latency_ms": basin_latency,
+                                "top3_files": basin_files[:3]
+                            },
+                            "graphrag": {
+                                "hit@1": graph_hit1, "hit@5": graph_hit5, "hit@10": graph_hit10,
+                                "recall": graph_recall, "mrr": graph_mrr, "latency_ms": graph_latency,
+                                "top3_files": graph_files[:3]
+                            }
                         }
-                    }
-                    records.append(record)
-                    log_f.write(json.dumps(record) + "\n")
-                    log_f.flush()
+                        records.append(record)
+                        log_f.write(json.dumps(record) + "\n")
+                        log_f.flush()
 
-                    b_h10 = metrics["basinrag"]["hit@10"] / total_evaluated
-                    g_h10 = metrics["graphrag"]["hit@10"] / total_evaluated
-                    b_mrr = metrics["basinrag"]["total_mrr"] / total_evaluated
-                    g_mrr = metrics["graphrag"]["total_mrr"] / total_evaluated
+                        b_h10 = metrics["basinrag"]["hit@10"] / total_evaluated
+                        g_h10 = metrics["graphrag"]["hit@10"] / total_evaluated
+                        b_mrr = metrics["basinrag"]["total_mrr"] / total_evaluated
+                        g_mrr = metrics["graphrag"]["total_mrr"] / total_evaluated
 
-                    print(f"[{total_evaluated}/{len(instances)}] {inst.instance_id} | "
-                          f"Basin Hit@10: {b_h10:.1%} (MRR: {b_mrr:.3f}) vs "
-                          f"Graph Hit@10: {g_h10:.1%} (MRR: {g_mrr:.3f})")
+                        print(f"[{total_evaluated}/{len(instances)}] {inst.instance_id} | "
+                              f"Basin Hit@10: {b_h10:.1%} (MRR: {b_mrr:.3f}) vs "
+                              f"Graph Hit@10: {g_h10:.1%} (MRR: {g_mrr:.3f})")
+                finally:
+                    engine = getattr(rag, "engine", None)
+                    close_fn = getattr(engine, "close_stores", None) if engine is not None else None
+                    if callable(close_fn):
+                        close_fn()
 
         finally:
             log_f.close()

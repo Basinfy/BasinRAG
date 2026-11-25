@@ -5,7 +5,8 @@ from typing import Any
 
 import numpy as np
 
-# Keep FlatIP longer to protect recall on mid-size BEIR corpora (e.g. SciFact ~5k).
+# Keep FlatIP through 2,048 nodes to preserve exact recall on small/medium corpora;
+# larger corpora switch to HNSW so vector search stays sub-linear.
 HNSW_THRESHOLD = 2048
 HNSW_EF_SEARCH = 256
 HNSW_EF_CONSTRUCTION = 80

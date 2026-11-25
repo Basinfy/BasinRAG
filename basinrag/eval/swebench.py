@@ -29,7 +29,7 @@ from .swebench_protocol import docker_available, build_eval_command
 DATASET_ID = "SWE-bench/SWE-bench_Lite"
 CHECKPOINT_METRIC_VERSION = "exact-path-v1"
 CHECKPOINT_PROTOCOL_REVISION = "swebench-retrieval-v2"
-CODE_CHUNKER_REVISION = "recursive-character-v1"
+CODE_CHUNKER_REVISION = "python-ast-symbols-v1"
 CODE_CHUNK_SIZE = 1200
 CODE_CHUNK_OVERLAP = 150
 CODE_CHUNK_SEPARATORS = ("\nclass ", "\ndef ", "\n\n", "\n", " ")
@@ -78,7 +78,11 @@ def _checkpoint_protocol_id(
         "use_rerank": bool(use_rerank),
         "query_prompt": query_prompt,
         "chunking": {
-            "implementation": "langchain_text_splitters.RecursiveCharacterTextSplitter",
+            "implementation": (
+                "basinrag.indexer.code_ast.extract_python_symbols"
+                if chunker_revision == CODE_CHUNKER_REVISION
+                else "langchain_text_splitters.RecursiveCharacterTextSplitter"
+            ),
             "revision": chunker_revision,
             "length_unit": "unicode-code-points",
             "size": int(chunk_size),
@@ -201,22 +205,14 @@ class RepoWorkspaceManager:
 
 
 class CodeRepoIngestor:
-    """Ingere código-fonte Python excluindo testes e docs para evitar data contamination."""
+    """Ingere código Python por símbolos AST (módulo/classe/função), sem testes/docs."""
 
     @staticmethod
     def ingest_codebase(rag: BasinRAG, repo_path: Path) -> int:
-        from langchain_text_splitters import RecursiveCharacterTextSplitter
         from ..indexer.condensation import node_layers
+        from ..indexer.code_ast import collect_import_targets, extract_python_symbols
         from ..core.ids import make_node_id
 
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=CODE_CHUNK_SIZE,
-            chunk_overlap=CODE_CHUNK_OVERLAP,
-            separators=list(CODE_CHUNK_SEPARATORS),
-        )
-
-        # Blindagem metodológica contra vazamento de dados:
-        # Ignora testes e docs para avaliar puramente a capacidade de encontrar o bug no código real.
         skip_dirs = {".git", ".basinrag", "__pycache__", "tests", "testing", "test", "docs", ".tox", "venv", ".env"}
 
         code_files = []
@@ -229,7 +225,7 @@ class CodeRepoIngestor:
         logger.info(f"Ingerindo {len(code_files)} arquivos Python de {repo_path.name}...")
 
         all_texts = []
-        chunk_metadata: list[dict[str, str | int]] = []
+        chunk_metadata: list[dict[str, Any]] = []
 
         for fpath in code_files:
             rel_path = fpath.relative_to(repo_path).as_posix()
@@ -238,14 +234,24 @@ class CodeRepoIngestor:
             except Exception:
                 continue
 
-            file_splits = splitter.split_text(content)
-            for idx, text in enumerate(file_splits):
+            imports = collect_import_targets(content, rel_path=rel_path)
+            units = extract_python_symbols(rel_path, content)
+            if not units:
+                continue
+            for unit in units:
+                text = str(unit["text"])
                 all_texts.append(text)
                 chunk_metadata.append({
                     "source": rel_path,
                     "rel_path": rel_path,
-                    "chunk_index": idx,
+                    "chunk_index": int(unit["chunk_index"]),
                     "text": text,
+                    "symbol": unit["symbol"],
+                    "kind": unit["kind"],
+                    "parent_symbol": unit.get("parent_symbol") or "",
+                    "imports": imports if unit.get("kind") == "module" else [],
+                    "start_line": unit.get("start_line"),
+                    "end_line": unit.get("end_line"),
                 })
 
         if not all_texts:
@@ -273,7 +279,15 @@ class CodeRepoIngestor:
                 "chunk_index": chunk_index,
                 "l1": layers["l1"],
                 "l2": layers["l2"],
-                "metadata": {"file_path": meta["rel_path"]},
+                "metadata": {
+                    "file_path": meta["rel_path"],
+                    "symbol": meta["symbol"],
+                    "kind": meta["kind"],
+                    "parent_symbol": meta["parent_symbol"],
+                    "imports": list(meta.get("imports") or []),
+                    "start_line": meta.get("start_line"),
+                    "end_line": meta.get("end_line"),
+                },
             })
 
         rag.engine.encoder_model = rag.config.encoder_model
@@ -424,6 +438,7 @@ class SWEBenchEvaluator:
                 repo_dir = self.workspace.prepare_repo(first.repo, first.base_commit)
 
                 rag = BasinRAG.create(
+                    load_existing_index=False,
                     storage_dir=storage_dir,
                     encoder_model=encoder_model,
                     reranker_model=reranker_model,
@@ -431,89 +446,98 @@ class SWEBenchEvaluator:
                     query_prompt=query_prompt,
                     ranking_mode=effective_ranking_mode,
                 )
-                n_chunks = CodeRepoIngestor.ingest_codebase(rag, repo_dir)
-                logger.info(f"Índice construído: {n_chunks} chunks para {first.repo}@{first.base_commit[:8]}")
+                try:
+                    n_chunks = CodeRepoIngestor.ingest_codebase(rag, repo_dir)
+                    logger.info(f"Índice construído: {n_chunks} chunks para {first.repo}@{first.base_commit[:8]}")
 
-                for inst in group:
-                    gt_files = inst.ground_truth_files
-                    if not gt_files:
-                        continue
+                    for inst in group:
+                        gt_files = inst.ground_truth_files
+                        if not gt_files:
+                            continue
 
-                    docs = rag.query(inst.problem_statement, search_type=search_type, top_k=candidate_k)
+                        docs = rag.query(inst.problem_statement, search_type=search_type, top_k=candidate_k)
 
-                    retrieved_files = []
-                    for doc in docs:
-                        fpath = doc.metadata.get("file_path") or doc.metadata.get("source") or ""
-                        norm_path = fpath.replace("\\", "/").strip()
-                        if norm_path and norm_path not in retrieved_files:
-                            retrieved_files.append(norm_path)
+                        retrieved_files = []
+                        for doc in docs:
+                            fpath = doc.metadata.get("file_path") or doc.metadata.get("source") or ""
+                            norm_path = fpath.replace("\\", "/").strip()
+                            if norm_path and norm_path not in retrieved_files:
+                                retrieved_files.append(norm_path)
 
-                    valid_count += 1
+                        valid_count += 1
 
-                    normalized_gt_files = {
-                        _normalise_repo_path(gt) for gt in gt_files if _normalise_repo_path(gt)
-                    }
+                        normalized_gt_files = {
+                            _normalise_repo_path(gt) for gt in gt_files if _normalise_repo_path(gt)
+                        }
 
-                    def matches_gt(f: str) -> bool:
-                        return _normalise_repo_path(f) in normalized_gt_files
+                        def matches_gt(f: str) -> bool:
+                            return _normalise_repo_path(f) in normalized_gt_files
 
-                    is_hit_1 = any(matches_gt(f) for f in retrieved_files[:1])
-                    is_hit_5 = any(matches_gt(f) for f in retrieved_files[:5])
-                    is_hit_10 = any(matches_gt(f) for f in retrieved_files[:10])
+                        is_hit_1 = any(matches_gt(f) for f in retrieved_files[:1])
+                        is_hit_5 = any(matches_gt(f) for f in retrieved_files[:5])
+                        is_hit_10 = any(matches_gt(f) for f in retrieved_files[:10])
 
-                    if is_hit_1:
-                        hit_1 += 1
-                    if is_hit_5:
-                        hit_5 += 1
-                    if is_hit_10:
-                        hit_10 += 1
+                        if is_hit_1:
+                            hit_1 += 1
+                        if is_hit_5:
+                            hit_5 += 1
+                        if is_hit_10:
+                            hit_10 += 1
 
-                    retrieved_top_k = {
-                        _normalise_repo_path(f)
-                        for f in retrieved_files[:top_k]
-                        if _normalise_repo_path(f)
-                    }
-                    found_gt = len(normalized_gt_files & retrieved_top_k)
-                    recall = found_gt / float(len(normalized_gt_files)) if normalized_gt_files else 0.0
-                    total_recall += recall
+                        retrieved_top_k = {
+                            _normalise_repo_path(f)
+                            for f in retrieved_files[:top_k]
+                            if _normalise_repo_path(f)
+                        }
+                        found_gt = len(normalized_gt_files & retrieved_top_k)
+                        recall = found_gt / float(len(normalized_gt_files)) if normalized_gt_files else 0.0
+                        total_recall += recall
 
-                    mrr = 0.0
-                    for rank, retrieved_file in enumerate(retrieved_files[:top_k], 1):
-                        if matches_gt(retrieved_file):
-                            mrr = 1.0 / rank
-                            break
-                    total_mrr += mrr
+                        mrr = 0.0
+                        for rank, retrieved_file in enumerate(retrieved_files[:top_k], 1):
+                            if matches_gt(retrieved_file):
+                                mrr = 1.0 / rank
+                                break
+                        total_mrr += mrr
 
-                    record = {
-                        "instance_id": inst.instance_id,
-                        "repo": inst.repo,
-                        "ground_truth_files": list(gt_files),
-                        "subset_id": subset_id,
-                        "protocol_id": protocol_id,
-                        "protocol_revision": CHECKPOINT_PROTOCOL_REVISION,
-                        "ranking_mode": effective_ranking_mode,
-                        "candidate_k": candidate_k,
-                        "chunking_protocol": {
-                            "revision": CODE_CHUNKER_REVISION,
-                            "size": CODE_CHUNK_SIZE,
-                            "overlap": CODE_CHUNK_OVERLAP,
-                            "embedding_tokenizer_policy": EMBEDDING_TOKENIZER_POLICY,
-                        },
-                        "retrieved_files_top5": retrieved_files[:5],
-                        "hit@1": is_hit_1,
-                        "hit@5": is_hit_5,
-                        "hit@10": is_hit_10,
-                        "recall": recall,
-                        "mrr": mrr,
-                    }
-                    per_instance_results.append(record)
+                        record = {
+                            "instance_id": inst.instance_id,
+                            "repo": inst.repo,
+                            "ground_truth_files": list(gt_files),
+                            "subset_id": subset_id,
+                            "protocol_id": protocol_id,
+                            "protocol_revision": CHECKPOINT_PROTOCOL_REVISION,
+                            "ranking_mode": effective_ranking_mode,
+                            "candidate_k": candidate_k,
+                            "chunking_protocol": {
+                                "revision": CODE_CHUNKER_REVISION,
+                                "size": CODE_CHUNK_SIZE,
+                                "overlap": CODE_CHUNK_OVERLAP,
+                                "embedding_tokenizer_policy": EMBEDDING_TOKENIZER_POLICY,
+                            },
+                            "retrieved_files_top5": retrieved_files[:5],
+                            "hit@1": is_hit_1,
+                            "hit@5": is_hit_5,
+                            "hit@10": is_hit_10,
+                            "recall": recall,
+                            "mrr": mrr,
+                        }
+                        per_instance_results.append(record)
 
-                    if checkpoint_f:
-                        checkpoint_f.write(json.dumps(record) + "\n")
-                        checkpoint_f.flush()
+                        if checkpoint_f:
+                            checkpoint_f.write(json.dumps(record) + "\n")
+                            checkpoint_f.flush()
 
-                    print(f"[{valid_count}/{len(instances)}] {inst.instance_id} ({inst.repo}) "
-                          f"-> Hit@1: {hit_1/valid_count:.1%} | Hit@5: {hit_5/valid_count:.1%} | Hit@10: {hit_10/valid_count:.1%} | MRR: {total_mrr/valid_count:.3f}")
+                        print(
+                            f"[{valid_count}/{len(instances)}] {inst.instance_id} ({inst.repo}) "
+                            f"-> Hit@1: {hit_1/valid_count:.1%} | Hit@5: {hit_5/valid_count:.1%} | "
+                            f"Hit@10: {hit_10/valid_count:.1%} | MRR: {total_mrr/valid_count:.3f}"
+                        )
+                finally:
+                    engine = getattr(rag, "engine", None)
+                    close_fn = getattr(engine, "close_stores", None) if engine is not None else None
+                    if callable(close_fn):
+                        close_fn()
         finally:
             if checkpoint_f:
                 checkpoint_f.close()
@@ -561,7 +585,7 @@ def main():
     parser.add_argument("--search-type", type=str, default="hybrid", help="Estratégia de busca (hybrid, auto, local, global)")
     parser.add_argument(
         "--ranking-mode",
-        choices=("hybrid_rrf", "experimental_topology"),
+        choices=("hybrid_rrf", "experimental_topology", "hybrid_topo_rrf"),
         default=None,
         help="Modo de ranking; por padrão usa BASINRAG_RANKING_MODE ou hybrid_rrf",
     )

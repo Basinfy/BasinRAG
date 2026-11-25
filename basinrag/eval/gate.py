@@ -18,6 +18,7 @@ SYSTEMS = (
     "hybrid_min",
     "hybrid_min_rerank",
     "hybrid_min_topo",
+    "hybrid_min_topo_rrf",
     "basinrag_full",
 )
 
@@ -141,6 +142,7 @@ def decide(
 
     scifact_hybrid = _ndcg(scifact, "hybrid_min")
     scifact_topo = _ndcg(scifact, "hybrid_min_topo")
+    scifact_topo_rrf = _ndcg(scifact, "hybrid_min_topo_rrf")
     scifact_delta = None
     if scifact_hybrid is None or scifact_topo is None:
         return {"DECISION": "GATE_INVALID", "reason": "SciFact control systems are missing", "warnings": warnings}
@@ -152,6 +154,19 @@ def decide(
             "scifact_delta_ndcg@10": scifact_delta,
             "warnings": warnings,
         }
+    if scifact_topo_rrf is not None:
+        rrf_delta = abs(scifact_topo_rrf - scifact_hybrid)
+        if rrf_delta >= SCIFACT_DELTA_MAX:
+            return {
+                "DECISION": "GATE_INVALID",
+                "reason": (
+                    f"SciFact hybrid_min_topo_rrf deviation {rrf_delta:.4f} "
+                    f"exceeds < {SCIFACT_DELTA_MAX:.3f}"
+                ),
+                "scifact_delta_ndcg@10": scifact_delta,
+                "scifact_topo_rrf_delta_ndcg@10": rrf_delta,
+                "warnings": warnings,
+            }
 
     if not longdoc or not longdoc_basins:
         return {
@@ -175,6 +190,7 @@ def decide(
 
     long_hybrid = _ndcg(longdoc, "hybrid_min")
     long_topo = _ndcg(longdoc, "hybrid_min_topo")
+    long_topo_rrf = _ndcg(longdoc, "hybrid_min_topo_rrf")
     long_encoder = _ndcg(longdoc, "encoder_pure")
     if long_hybrid is None or long_topo is None or long_encoder is None:
         return {
@@ -185,8 +201,10 @@ def decide(
         }
 
     topo_gain = long_topo - long_hybrid
+    if long_topo_rrf is not None:
+        topo_gain = max(topo_gain, long_topo_rrf - long_hybrid)
     candidates: List[float] = []
-    for name in ("hybrid_min_topo", "basinrag_full"):
+    for name in ("hybrid_min_topo", "hybrid_min_topo_rrf", "basinrag_full"):
         candidate = _ndcg(longdoc, name)
         if candidate is not None:
             candidates.append(candidate)
@@ -203,6 +221,7 @@ def decide(
         "longdoc_topo_gain_ndcg@10": topo_gain,
         "longdoc_best_basin_ndcg@10": best_basin,
         "longdoc_encoder_ndcg@10": long_encoder,
+        "longdoc_topo_rrf_ndcg@10": long_topo_rrf,
         "warnings": warnings,
     }
 
@@ -281,6 +300,7 @@ class GateSearcher:
         if system not in SYSTEMS:
             raise ValueError(f"unknown system {system}")
         use_hop = system in ("hybrid_min_topo", "basinrag_full")
+        use_topo_rrf = system == "hybrid_min_topo_rrf"
         use_rerank = system in ("hybrid_min_rerank", "basinrag_full")
         emb = self.encode(query)
         long_doc = not index_is_flat(self.engine)
@@ -309,6 +329,8 @@ class GateSearcher:
                 use_confidence_gate=False,
                 hop_missing="penalty",
                 expand_graph=False,
+                use_topo_channel=use_topo_rrf,
+                topo_channel_beta=0.15,
             )
 
         if use_rerank and self.reranker and hits and not index_is_flat(self.engine):

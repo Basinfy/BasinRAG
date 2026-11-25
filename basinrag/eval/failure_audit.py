@@ -319,6 +319,8 @@ def main():
     parser.add_argument("--chunk-overlap", type=int, default=128)
     parser.add_argument("--compare-flat", action="store_true")
     parser.add_argument("--with-rerank", action="store_true", help="Include CE stage (slower)")
+    parser.add_argument("--scifact-revision", type=str, default=None)
+    parser.add_argument("--qasper-revision", type=str, default=None)
     parser.add_argument("--skip-scifact", action="store_true")
     parser.add_argument("--longdoc-only", action="store_true")
     parser.add_argument("--skip-longdoc", action="store_true")
@@ -333,7 +335,7 @@ def main():
 
     if not args.skip_scifact and not args.longdoc_only:
         print("[audit] SciFact...", flush=True)
-        corpus, queries, qrels = load_scifact()
+        corpus, queries, qrels = load_scifact(revision=args.scifact_revision)
         report["scifact"] = run_corpus_audit(
             name="scifact",
             corpus=corpus,
@@ -354,7 +356,9 @@ def main():
 
     if not args.skip_longdoc:
         print("[audit] QASPER long-doc...", flush=True)
-        corpus, queries, qrels = load_qasper(args.max_papers, args.max_queries)
+        corpus, queries, qrels = load_qasper(
+            args.max_papers, args.max_queries, revision=args.qasper_revision
+        )
         report["qasper"] = run_corpus_audit(
             name="qasper",
             corpus=corpus,

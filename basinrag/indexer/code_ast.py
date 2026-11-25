@@ -1,0 +1,264 @@
+"""AST-based Python symbol extraction for code-repo topology."""
+from __future__ import annotations
+
+import ast
+from typing import Any, Dict, List, Sequence, Tuple
+
+
+def _span_text(source: str, node: ast.AST) -> str:
+    lines = source.splitlines()
+    start = max(0, int(getattr(node, "lineno", 1)) - 1)
+    end = int(getattr(node, "end_lineno", start + 1) or (start + 1))
+    return "\n".join(lines[start:end]).strip()
+
+
+def _emit_large_aware_unit(
+    units: List[Dict[str, Any]],
+    *,
+    text: str,
+    symbol: str,
+    kind: str,
+    start_line: int,
+    end_line: int,
+    parent_symbol: str,
+    max_chars: int = 2400,
+) -> None:
+    text = text.strip()
+    if not text:
+        return
+    if len(text) <= max_chars:
+        units.append({
+            "text": text,
+            "symbol": symbol,
+            "kind": kind,
+            "start_line": start_line,
+            "end_line": end_line,
+            "parent_symbol": parent_symbol,
+            "chunk_index": len(units),
+        })
+        return
+    lines = text.splitlines()
+    buf: List[str] = []
+    buf_len = 0
+    part = 0
+    chunk_start = start_line
+    for offset, line in enumerate(lines):
+        add = len(line) + (1 if buf else 0)
+        if buf and buf_len + add > max_chars:
+            part_end = start_line + offset - 1
+            units.append({
+                "text": "\n".join(buf).strip(),
+                "symbol": symbol if part == 0 else f"{symbol}#part{part}",
+                "kind": kind,
+                "start_line": chunk_start,
+                "end_line": max(chunk_start, part_end),
+                "parent_symbol": parent_symbol if part == 0 else symbol,
+                "chunk_index": len(units),
+            })
+            part += 1
+            buf = [line]
+            buf_len = len(line)
+            chunk_start = start_line + offset
+        else:
+            buf.append(line)
+            buf_len += add if buf_len else len(line)
+    if buf:
+        units.append({
+            "text": "\n".join(buf).strip(),
+            "symbol": symbol if part == 0 else f"{symbol}#part{part}",
+            "kind": kind,
+            "start_line": chunk_start,
+            "end_line": max(chunk_start, end_line),
+            "parent_symbol": parent_symbol if part == 0 else symbol,
+            "chunk_index": len(units),
+        })
+
+
+def extract_python_symbols(rel_path: str, source: str, max_chars: int = 2400) -> List[Dict[str, Any]]:
+    """Split a Python file into module/class/function units with parent links.
+
+    Returns dicts with keys: text, symbol, kind, start_line, end_line,
+    parent_symbol, chunk_index (document order).
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        text = (source or "").strip()
+        if not text:
+            return []
+        units: List[Dict[str, Any]] = []
+        _emit_large_aware_unit(
+            units,
+            text=text,
+            symbol=rel_path,
+            kind="module",
+            start_line=1,
+            end_line=max(1, text.count("\n") + 1),
+            parent_symbol="",
+            max_chars=max_chars,
+        )
+        for i, unit in enumerate(units):
+            unit["chunk_index"] = i
+        return units
+
+    units = []
+    body = list(tree.body)
+    lines = source.splitlines()
+    block_idx = 0
+
+    def _emit_module_block(block_nodes: Sequence[ast.AST]) -> None:
+        nonlocal block_idx
+        if not block_nodes:
+            return
+        start = int(getattr(block_nodes[0], "lineno", 1))
+        end = int(getattr(block_nodes[-1], "end_lineno", start) or start)
+        block_text = "\n".join(lines[start - 1 : end]).strip()
+        if not block_text:
+            return
+        sym = f"{rel_path}::__module__" if block_idx == 0 else f"{rel_path}::__module_block_{block_idx}__"
+        block_idx += 1
+        _emit_large_aware_unit(
+            units,
+            text=block_text,
+            symbol=sym,
+            kind="module",
+            start_line=start,
+            end_line=end,
+            parent_symbol="",
+            max_chars=max_chars,
+        )
+
+    def walk(nodes: Sequence[ast.AST], parent_symbol: str, *, is_top_level: bool = False) -> None:
+        pending_module_nodes: List[ast.AST] = []
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if is_top_level and pending_module_nodes:
+                    _emit_module_block(pending_module_nodes)
+                    pending_module_nodes = []
+                name = node.name
+                qual = f"{parent_symbol}.{name}" if parent_symbol else f"{rel_path}::{name}"
+                text = _span_text(source, node)
+                _emit_large_aware_unit(
+                    units,
+                    text=text,
+                    symbol=qual,
+                    kind="function",
+                    start_line=int(node.lineno),
+                    end_line=int(getattr(node, "end_lineno", node.lineno) or node.lineno),
+                    parent_symbol=parent_symbol,
+                    max_chars=max_chars,
+                )
+            elif isinstance(node, ast.ClassDef):
+                if is_top_level and pending_module_nodes:
+                    _emit_module_block(pending_module_nodes)
+                    pending_module_nodes = []
+                name = node.name
+                qual = f"{parent_symbol}.{name}" if parent_symbol else f"{rel_path}::{name}"
+                # Class header + docstring / attributes before nested defs
+                nested = [
+                    n for n in node.body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                ]
+                if nested:
+                    header_end = min(int(getattr(n, "lineno", node.lineno)) for n in nested) - 1
+                else:
+                    header_end = int(getattr(node, "end_lineno", node.lineno) or node.lineno)
+                header = "\n".join(lines[int(node.lineno) - 1 : max(int(node.lineno), header_end)]).strip()
+                if not header:
+                    header = f"class {name}:"
+                _emit_large_aware_unit(
+                    units,
+                    text=header,
+                    symbol=qual,
+                    kind="class",
+                    start_line=int(node.lineno),
+                    end_line=max(int(node.lineno), header_end),
+                    parent_symbol=parent_symbol,
+                    max_chars=max_chars,
+                )
+                walk(list(node.body), qual, is_top_level=False)
+            elif is_top_level:
+                pending_module_nodes.append(node)
+        if is_top_level and pending_module_nodes:
+            _emit_module_block(pending_module_nodes)
+
+    walk(body, "", is_top_level=True)
+    for i, unit in enumerate(units):
+        unit["chunk_index"] = i
+    return units
+
+
+def collect_import_targets(source: str, rel_path: str = "") -> List[str]:
+    """Return dotted module names imported by ``source`` (best-effort)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    rel_parts = rel_path.replace("\\", "/").split("/") if rel_path else []
+    pkg_parts = rel_parts[:-1] if len(rel_parts) > 1 else []
+    targets: List[str] = []
+    seen = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name and alias.name not in seen:
+                    seen.add(alias.name)
+                    targets.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            level = int(getattr(node, "level", 0) or 0)
+            mod = node.module or ""
+            if level > 0 and pkg_parts:
+                up = level - 1
+                base = pkg_parts[: len(pkg_parts) - up] if up < len(pkg_parts) else []
+                resolved = ".".join([*base, *([mod] if mod else [])])
+                if resolved and resolved not in seen:
+                    seen.add(resolved)
+                    targets.append(resolved)
+                for alias in node.names:
+                    if alias.name and alias.name != "*":
+                        candidate = f"{resolved}.{alias.name}" if resolved else alias.name
+                        if candidate not in seen:
+                            seen.add(candidate)
+                            targets.append(candidate)
+            elif mod and mod not in seen:
+                seen.add(mod)
+                targets.append(mod)
+    return targets
+
+
+def resolve_structural_links(
+    nodes: List[Dict[str, Any]],
+) -> List[Tuple[str, str, str]]:
+    """Build (parent_id, child_id, edge_type) from symbol metadata.
+
+    Edge types: ``contains`` (parent_symbol → child), ``import`` (module →
+    imported module preamble when present).
+    """
+    by_symbol: Dict[str, str] = {}
+    by_module_prefix: Dict[str, str] = {}
+    for node in nodes:
+        nid = str(node["id"])
+        meta = node.get("metadata") or {}
+        symbol = str(meta.get("symbol") or "")
+        if symbol:
+            by_symbol[symbol] = nid
+        kind = str(meta.get("kind") or "")
+        source = str(node.get("source") or meta.get("file_path") or "")
+        if kind == "module" and source:
+            by_module_prefix[source.replace("\\", "/").rsplit(".", 1)[0].replace("/", ".")] = nid
+            by_module_prefix[source] = nid
+
+    edges: List[Tuple[str, str, str]] = []
+    for node in nodes:
+        child = str(node["id"])
+        meta = node.get("metadata") or {}
+        parent_sym = str(meta.get("parent_symbol") or "")
+        if parent_sym and parent_sym in by_symbol:
+            edges.append((by_symbol[parent_sym], child, "contains"))
+        for target in meta.get("imports") or []:
+            # Map "pkg.mod" → file path keys when possible
+            key = str(target)
+            parent = by_module_prefix.get(key) or by_module_prefix.get(key.replace(".", "/") + ".py")
+            if parent and parent != child:
+                edges.append((parent, child, "import"))
+    return edges

@@ -260,7 +260,7 @@ def diversify_by_document(
         doc: max(scores.get(nid, 0.0) for nid in nids)
         for doc, nids in by_doc.items()
     }
-    docs_ranked = sorted(doc_score, key=lambda doc: doc_score[doc], reverse=True)
+    docs_ranked = sorted(doc_score, key=lambda doc: (-doc_score[doc], str(doc)))
     queues = {doc: deque(by_doc[doc]) for doc in docs_ranked}
     out: List[str] = []
     while len(out) < top_k:

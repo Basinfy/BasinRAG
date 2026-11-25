@@ -1,5 +1,6 @@
 from collections import deque
-from typing import List, Any, Optional
+import threading
+from typing import ClassVar, List, Any, Optional
 import numpy as np
 from pydantic import ConfigDict
 from ..contracts import SearchType
@@ -13,7 +14,7 @@ from .hybrid_search import HybridSearch
 from .fusion import index_is_flat
 from .reranker import CrossEncoderReranker
 from .router import IntelligentQueryRouter
-from .briefing import BriefingPacket, cap_satellite
+from .briefing import BriefingPacket, cap_satellite, interleave_by_mass
 from .prompts import QUERY_PROMPT
 
 
@@ -26,6 +27,10 @@ class BasinRAGRetriever(BaseRetriever):
     query_prompt: str = QUERY_PROMPT
     use_rerank: bool = False
     ranking_mode: str = "hybrid_rrf"
+    expand_graph: bool = False
+    topo_channel_beta: float = 0.15
+    # Max non-seed context nodes from the same document/file in one briefing.
+    BASIN_CONTEXT_PER_SOURCE: ClassVar[int] = 2
 
     _local: Optional[TopologicalLocalSearch] = None
     _global: Optional[TopologicalGlobalSearch] = None
@@ -37,9 +42,8 @@ class BasinRAGRetriever(BaseRetriever):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._query_cache = {}
+        self._cache_lock = threading.RLock()
         self._rebuild_indexes()
-        if self._router is None:
-            self._router = IntelligentQueryRouter(self.encoder, query_prompt=self.query_prompt)
 
     def _rebuild_indexes(self):
         self._local = TopologicalLocalSearch(self.engine)
@@ -63,7 +67,13 @@ class BasinRAGRetriever(BaseRetriever):
             if self.use_rerank
             else None
         )
-        self._router = IntelligentQueryRouter(self.encoder, query_prompt=self.query_prompt)
+        self._router = None
+
+    def _ensure_router(self) -> IntelligentQueryRouter:
+        with self._cache_lock:
+            if self._router is None:
+                self._router = IntelligentQueryRouter(self.encoder, query_prompt=self.query_prompt)
+            return self._router
 
     def configure(self, search_type: Optional[SearchType] = None, top_k: Optional[int] = None):
         if search_type is not None:
@@ -80,16 +90,23 @@ class BasinRAGRetriever(BaseRetriever):
         text = query
         if apply_prompt and self.query_prompt and not query.startswith(self.query_prompt):
             text = f"{self.query_prompt}{query}"
-        if text not in self._query_cache:
+        metadata = getattr(self.engine, "index_metadata", {}) or {}
+        enc_rev = str(metadata.get("encoder_revision") or "")
+        cache_key = (enc_rev, self.query_prompt, text)
+        with self._cache_lock:
+            cached = self._query_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        emb = self.encoder.encode(text)
+        emb = np.asarray(emb, dtype=np.float32)
+        norm = float(np.linalg.norm(emb))
+        if norm > 0:
+            emb = emb / norm
+        with self._cache_lock:
             if len(self._query_cache) >= 512:
                 self._query_cache.pop(next(iter(self._query_cache)))
-            emb = self.encoder.encode(text)
-            emb = np.asarray(emb, dtype=np.float32)
-            norm = float(np.linalg.norm(emb))
-            if norm > 0:
-                emb = emb / norm
-            self._query_cache[text] = emb
-        return self._query_cache[text]
+            self._query_cache[cache_key] = emb
+        return emb
 
     def brief(
         self, query: str, search_type: Optional[SearchType] = None, top_k: Optional[int] = None
@@ -104,19 +121,24 @@ class BasinRAGRetriever(BaseRetriever):
         assert self._local is not None
         assert self._global is not None
         assert self._hybrid is not None
-        assert self._router is not None
         if strategy == "auto":
+            router = self._ensure_router()
             try:
-                strategy = self._router.route_with_embeddings(query, query_emb)
+                strategy = router.route_with_embeddings(query, query_emb)
             except TypeError:
                 # Compatibility for custom router adapters that accept only query text.
-                strategy = self._router.route_with_embeddings(query)
+                strategy = router.route_with_embeddings(query)
 
         packet = BriefingPacket()
         context_nodes: List[dict[str, Any]] = []
         experimental = self.ranking_mode == "experimental_topology"
-        # Seeds are always hybrid RRF. experimental_topology only ORs hop/DRF/expand
-        # on that pool; local/global never replace the seed list.
+        use_topo_channel = self.ranking_mode == "hybrid_topo_rrf"
+        # Seeds are always hybrid RRF. experimental_topology ORs hop/DRF/expand;
+        # expand_graph alone may expand without hop/DRF (no-op on flat);
+        # hybrid_topo_rrf adds a 3rd RRF channel on long-doc only.
+        expand = bool(experimental or self.expand_graph)
+        if self.expand_graph and not experimental and index_is_flat(self.engine):
+            expand = False
         nodes = self._hybrid.search_nodes(
             query,
             query_emb,
@@ -124,7 +146,9 @@ class BasinRAGRetriever(BaseRetriever):
             use_confidence_gate=False,
             use_hop_prior=experimental,
             use_multi_signal_drf=experimental,
-            expand_graph=experimental,
+            expand_graph=expand,
+            use_topo_channel=use_topo_channel,
+            topo_channel_beta=self.topo_channel_beta,
         )
         if not nodes:
             return packet
@@ -133,7 +157,25 @@ class BasinRAGRetriever(BaseRetriever):
             nodes,
             confidence=self._dense_confidence(query_emb, [item["id"] for item in nodes]),
         )
-        seed_count = len(packet.node_ids)
+
+        # Select/rerank final k seeds FIRST (on raw leaf text for parity with GateSearcher),
+        # then hydrate route-specific and rho-basin context around only the returned seeds.
+        raw_seed_items = [
+            (
+                nid,
+                self.engine.graph.nodes[nid].get("text", "") if nid in self.engine.graph else hub_text,
+            )
+            for nid, hub_text in zip(packet.node_ids, packet.hubs)
+        ]
+        expanded_hub_by_id = dict(zip(packet.node_ids, packet.hubs))
+        reranker = self._reranker
+        if raw_seed_items and self._should_rerank() and reranker is not None:
+            ordered = reranker.rerank_items(query, raw_seed_items, top_k=k)
+            final_seed_ids = [nid for nid, _ in ordered]
+        else:
+            final_seed_ids = [nid for nid, _ in raw_seed_items[:k]]
+        packet.node_ids = list(final_seed_ids)
+        packet.hubs = [expanded_hub_by_id.get(nid, "") for nid in final_seed_ids]
 
         if strategy == "local":
             # PPR/hops can contribute context, but never replace or
@@ -148,29 +190,43 @@ class BasinRAGRetriever(BaseRetriever):
                 for nid, text in zip(part.get("node_ids") or [], part.get("hubs") or []):
                     context_nodes.append({"id": nid, "text": text})
 
-        context_nodes.extend(self._basin_context_nodes(packet.node_ids[:seed_count], max(k, 1)))
+        context_nodes.extend(self._basin_context_nodes(final_seed_ids, max(k, 1)))
         seen = set(packet.node_ids)
+        deduped_context: List[dict[str, Any]] = []
         for item in context_nodes:
             nid = item.get("id")
             if not nid or nid in seen or nid not in self.engine.graph:
                 continue
             seen.add(nid)
-            packet.node_ids.append(nid)
-            packet.neighbors.append(
-                self._parent_context_text(nid, item.get("text") or self.engine.graph.nodes[nid].get("text", ""))
-            )
+            deduped_context.append(item)
 
-        # Only the seed list enters ranking/reranking. Route-specific topology
-        # remains briefing context appended after those seed passages.
-        seed_items = list(zip(packet.node_ids[:seed_count], packet.hubs[:seed_count]))
-        context_ids = packet.node_ids[seed_count:]
-        if seed_items and self._should_rerank():
-            ordered = self._reranker.rerank_items(query, seed_items, top_k=k)
-            packet.node_ids = [nid for nid, _ in ordered] + context_ids
-            packet.hubs = [text for _, text in ordered]
-        elif seed_items:
-            packet.node_ids = packet.node_ids[: min(seed_count, k)] + context_ids
-            packet.hubs = packet.hubs[:k]
+        if len(deduped_context) > 1:
+            basins = getattr(self.engine, "basins", None) or {}
+            basin_ids_ordered: List[str] = []
+            for item in deduped_context:
+                bid = str(item.get("basin_id") or self.engine.graph.nodes[item["id"]].get("basin_id") or "")
+                if bid and bid not in basin_ids_ordered:
+                    basin_ids_ordered.append(bid)
+            if len(basin_ids_ordered) > 1:
+                sizes = {
+                    bid: max(1, basins[bid].rho_tree.number_of_nodes()) if bid in basins else 1
+                    for bid in basin_ids_ordered
+                }
+                total_sz = sum(sizes.values()) or 1
+                shares = {bid: sz / total_sz for bid, sz in sizes.items()}
+                deduped_context = interleave_by_mass(
+                    deduped_context,
+                    basin_ids_ordered,
+                    shares,
+                    lambda it: str(it.get("basin_id") or self.engine.graph.nodes[it["id"]].get("basin_id") or ""),
+                )
+
+        for item in deduped_context:
+            nid = str(item["id"])
+            raw_text = item.get("text") or self.engine.graph.nodes[nid].get("text", "")
+            packet.node_ids.append(nid)
+            packet.neighbors.append(self._parent_context_text(nid, raw_text))
+
         # Abstention uses dense support for the returned seed passages only.
         # Do not let an unused candidate, RRF/PPR score, hop prior, or context
         # expansion raise the confidence of the answer.
@@ -201,13 +257,19 @@ class BasinRAGRetriever(BaseRetriever):
         )
 
     def _basin_context_nodes(self, seed_ids: List[str], limit: int) -> List[dict[str, Any]]:
-        """Hydrate rho-tree siblings after RRF seeds. Flat 1:1 basins add nothing."""
+        """Hydrate rho-tree siblings after RRF seeds. Flat 1:1 basins add nothing.
+
+        Candidates are ordered by ρ-hop ascending, then basin cohesion descending,
+        with a per-source/file cap so one document cannot fill the neighbor budget.
+        Text includes the sequential parent window via ``_parent_context_text``.
+        """
         if limit <= 0 or not seed_ids:
             return []
-        extra: List[dict[str, Any]] = []
         seen = set(seed_ids)
         basins = getattr(self.engine, "basins", None) or {}
         basin_id_of = getattr(self.engine, "basin_id_of", None)
+        hops_of = getattr(self.engine, "hops_of", None)
+        candidates: List[tuple[int, float, str, str, str]] = []
         for nid in seed_ids:
             bid = basin_id_of(nid) if callable(basin_id_of) else None
             if not bid and nid in self.engine.graph:
@@ -216,16 +278,35 @@ class BasinRAGRetriever(BaseRetriever):
             tree = getattr(basin, "rho_tree", None)
             if tree is None:
                 continue
+            cohesion = float(getattr(basin, "cohesion", 1.0) or 1.0)
             for mid in tree.nodes:
                 if mid in seen or mid not in self.engine.graph:
                     continue
                 seen.add(mid)
-                extra.append({
-                    "id": mid,
-                    "text": self.engine.graph.nodes[mid].get("text", ""),
-                })
-                if len(extra) >= limit:
-                    return extra
+                if callable(hops_of):
+                    hop = int(hops_of(mid) or 0)
+                else:
+                    hop = int(self.engine.graph.nodes[mid].get("hops", 0) or 0)
+                source = str(
+                    self.engine.graph.nodes[mid].get("source")
+                    or (self.engine.graph.nodes[mid].get("metadata") or {}).get("file_path")
+                    or ""
+                )
+                candidates.append((hop, -cohesion, mid, source, str(bid)))
+
+        candidates.sort(key=lambda row: (row[0], row[1], row[2]))
+        extra: List[dict[str, Any]] = []
+        per_source: dict[str, int] = {}
+        for _hop, _coh, mid, source, bid in candidates:
+            if source:
+                used = per_source.get(source, 0)
+                if used >= self.BASIN_CONTEXT_PER_SOURCE:
+                    continue
+                per_source[source] = used + 1
+            raw = self.engine.graph.nodes[mid].get("text", "")
+            extra.append({"id": mid, "text": raw, "basin_id": bid})
+            if len(extra) >= limit:
+                break
         return extra
 
     def _dense_confidence(self, query_embedding: np.ndarray, node_ids) -> float:
@@ -335,13 +416,11 @@ class BasinRAGRetriever(BaseRetriever):
                 if txt:
                     window[nidx] = txt
                 queued.append((nbr, nidx))
-        ordered = [window[idx]]
-        seen_text = {window[idx]}
+        ordered: List[str] = []
+        seen_text: set[str] = set()
         for nidx in sorted(window):
-            if nidx == idx:
-                continue
             txt = window[nidx]
-            if txt not in seen_text:
+            if txt and txt not in seen_text:
                 seen_text.add(txt)
                 ordered.append(txt)
         return "\n\n".join(ordered)

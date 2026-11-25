@@ -3,7 +3,7 @@ import sqlite3
 import json
 import threading
 from pathlib import Path
-from typing import Any, Iterator, Dict, List, Tuple
+from typing import Any, Iterator, Dict, List, Optional, Tuple
 
 class DiskKVStore:
     """
@@ -105,14 +105,20 @@ class DiskKVStore:
             return val
 
     def iter_keys(self, batch_size: int = 2000) -> Iterator[str]:
-        """Iterador com streaming paginado para evitar picos de memória RAM."""
-        offset = 0
+        """Iterador com streaming paginado determinístico via keyset pagination."""
+        last_key: Optional[str] = None
         while True:
             with self._lock:
-                cursor = self.conn.execute(
-                    f'SELECT key FROM "{self.table_name}" LIMIT ? OFFSET ?',
-                    (batch_size, offset)
-                )
+                if last_key is None:
+                    cursor = self.conn.execute(
+                        f'SELECT key FROM "{self.table_name}" ORDER BY key LIMIT ?',
+                        (batch_size,),
+                    )
+                else:
+                    cursor = self.conn.execute(
+                        f'SELECT key FROM "{self.table_name}" WHERE key > ? ORDER BY key LIMIT ?',
+                        (last_key, batch_size),
+                    )
                 rows = cursor.fetchall()
             if not rows:
                 break
@@ -120,17 +126,23 @@ class DiskKVStore:
                 yield row[0]
             if len(rows) < batch_size:
                 break
-            offset += len(rows)
+            last_key = rows[-1][0]
 
     def iter_items(self, batch_size: int = 2000) -> Iterator[Tuple[str, Any]]:
-        """Iterador com streaming paginado de pares (chave, valor) decodificados."""
-        offset = 0
+        """Iterador com streaming paginado determinístico de pares (chave, valor) decodificados."""
+        last_key: Optional[str] = None
         while True:
             with self._lock:
-                cursor = self.conn.execute(
-                    f'SELECT key, value FROM "{self.table_name}" LIMIT ? OFFSET ?',
-                    (batch_size, offset)
-                )
+                if last_key is None:
+                    cursor = self.conn.execute(
+                        f'SELECT key, value FROM "{self.table_name}" ORDER BY key LIMIT ?',
+                        (batch_size,),
+                    )
+                else:
+                    cursor = self.conn.execute(
+                        f'SELECT key, value FROM "{self.table_name}" WHERE key > ? ORDER BY key LIMIT ?',
+                        (last_key, batch_size),
+                    )
                 rows = cursor.fetchall()
             if not rows:
                 break
@@ -138,25 +150,31 @@ class DiskKVStore:
                 yield (row[0], json.loads(row[1]))
             if len(rows) < batch_size:
                 break
-            offset += len(rows)
+            last_key = rows[-1][0]
 
     def iter_values(self, batch_size: int = 2000) -> Iterator[Any]:
-        """Iterador com streaming paginado de valores decodificados."""
-        offset = 0
+        """Iterador com streaming paginado determinístico de valores decodificados."""
+        last_key: Optional[str] = None
         while True:
             with self._lock:
-                cursor = self.conn.execute(
-                    f'SELECT value FROM "{self.table_name}" LIMIT ? OFFSET ?',
-                    (batch_size, offset)
-                )
+                if last_key is None:
+                    cursor = self.conn.execute(
+                        f'SELECT key, value FROM "{self.table_name}" ORDER BY key LIMIT ?',
+                        (batch_size,),
+                    )
+                else:
+                    cursor = self.conn.execute(
+                        f'SELECT key, value FROM "{self.table_name}" WHERE key > ? ORDER BY key LIMIT ?',
+                        (last_key, batch_size),
+                    )
                 rows = cursor.fetchall()
             if not rows:
                 break
             for row in rows:
-                yield json.loads(row[0])
+                yield json.loads(row[1])
             if len(rows) < batch_size:
                 break
-            offset += len(rows)
+            last_key = rows[-1][0]
 
     def keys(self) -> List[str]:
         return list(self.iter_keys())
@@ -221,17 +239,17 @@ class DiskKVStore:
 
     def backup_to(self, dest_path: str) -> None:
         """Create an atomic, streaming SQLite backup to dest_path without in-memory deserialization."""
-        self._require_writable()
         dest_abs = os.path.abspath(dest_path)
         src_abs = os.path.abspath(self.db_path)
         if dest_abs == src_abs:
             return
         os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
         with self._lock:
-            try:
-                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except Exception:
-                pass
+            if not self.read_only:
+                try:
+                    self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except Exception:
+                    pass
             dest_conn = sqlite3.connect(dest_path)
             try:
                 self.conn.backup(dest_conn)

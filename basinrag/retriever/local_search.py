@@ -1,10 +1,134 @@
-from typing import List, Dict, Any
+from collections import deque
+from typing import Any, Dict, List, Optional, Sequence
+import math
 import numpy as np
 from ..core.topology import BasinTopologyEngine
 from ..core.vector_index import build_ip_index
 from .fusion import HOP_LAMBDA
 from .briefing import MIN_CONFIDENCE
-import math
+
+
+def compute_hub_threshold(graph: Any) -> int:
+    """99th-percentile degree floor (min 50) to skip generic transit hubs."""
+    if graph is None or graph.number_of_nodes() == 0:
+        return 50
+    degrees = sorted(int(graph.degree(nid)) for nid in graph.nodes)
+    p99_idx = min(len(degrees) - 1, int(len(degrees) * 0.99))
+    return max(50, degrees[p99_idx])
+
+
+def compute_hub_penalized_flux(
+    engine: Any,
+    seed_ids: Sequence[str],
+    allowed_nodes: Optional[set[str]] = None,
+    *,
+    decay_factor: float = 0.70,
+    max_depth: int = 3,
+    hub_penalty_exp: float = 0.50,
+    min_threshold: float = 0.01,
+) -> Dict[str, float]:
+    """Hub-Penalized Spectral Flux over structural edges (excluding virtual-edge)."""
+    graph = getattr(engine, "graph", None)
+    if graph is None or not seed_ids:
+        return {}
+    seeds = [s for s in seed_ids if s in graph and (allowed_nodes is None or s in allowed_nodes)]
+    if not seeds:
+        return {}
+
+    scores: Dict[str, float] = {s: 1.0 for s in seeds}
+    frontier = set(seeds)
+    for depth in range(1, max(1, int(max_depth)) + 1):
+        next_frontier: set[str] = set()
+        current_decay = decay_factor ** depth
+        for curr in frontier:
+            curr_score = scores.get(curr, 0.0)
+            if curr_score <= 0.0:
+                continue
+            for nbr in graph.neighbors(curr):
+                if allowed_nodes is not None and nbr not in allowed_nodes:
+                    continue
+                edge = graph.edges[curr, nbr]
+                if edge.get("type") == "virtual-edge":
+                    continue
+                deg = max(1, int(graph.degree(nbr)))
+                penalty = 1.0 / (deg ** hub_penalty_exp)
+                edge_weight = float(edge.get("weight", 1.0) or 1.0)
+                if edge_weight <= 0.0:
+                    edge_weight = 1.0
+                delta = curr_score * edge_weight * penalty * current_decay
+                if delta < min_threshold / 2.0:
+                    continue
+                prev = scores.get(nbr, 0.0)
+                updated = min(1.0, prev + delta)
+                if prev == 0.0:
+                    next_frontier.add(nbr)
+                scores[nbr] = updated
+        frontier = next_frontier
+        if not frontier:
+            break
+    return {nid: round(val, 6) for nid, val in scores.items() if val >= min_threshold}
+
+
+def compute_local_ppr(
+    engine: BasinTopologyEngine,
+    allowed_nodes: set[str],
+    entrypoint_scores: Dict[str, float],
+    alpha: float = 0.50,
+    max_iter: int = 15,
+    tol: float = 1e-5,
+) -> Dict[str, float]:
+    """Personalized PageRank on the induced subgraph with mass conservation."""
+    nodes = list(allowed_nodes)
+    n = len(nodes)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {nodes[0]: 1.0}
+
+    total_teleport = sum(entrypoint_scores.get(nid, 0.0) for nid in nodes)
+    if total_teleport > 0:
+        v = {nid: entrypoint_scores.get(nid, 0.0) / total_teleport for nid in nodes}
+    else:
+        v = {nid: 1.0 / n for nid in nodes}
+
+    adj = {}
+    deg = {}
+    for u in nodes:
+        nbrs = [nbr for nbr in engine.graph.neighbors(u) if nbr in allowed_nodes]
+        adj[u] = nbrs
+        deg[u] = (
+            sum(float(engine.graph.edges[u, nbr].get("weight", 1.0)) for nbr in nbrs)
+            if nbrs
+            else 0.0
+        )
+
+    p = dict(v)
+    for _ in range(max_iter):
+        p_next = {nid: (1.0 - alpha) * v[nid] for nid in nodes}
+        dangling_sum = 0.0
+
+        for u in nodes:
+            if deg[u] > 0:
+                share = (alpha * p[u]) / deg[u]
+                for nbr in adj[u]:
+                    w = float(engine.graph.edges[u, nbr].get("weight", 1.0))
+                    p_next[nbr] += share * w
+            else:
+                dangling_sum += alpha * p[u]
+
+        if dangling_sum > 0:
+            for nid in nodes:
+                p_next[nid] += dangling_sum * v[nid]
+
+        diff = sum(abs(p_next[nid] - p[nid]) for nid in nodes)
+        p = p_next
+        if diff < tol:
+            break
+
+    max_v = max(p.values()) if p else 1.0
+    if max_v < 1e-9:
+        max_v = 1.0
+    return {nid: float(p[nid] / max_v) for nid in nodes}
 
 
 class TopologicalLocalSearch:
@@ -82,7 +206,7 @@ class TopologicalLocalSearch:
         out = []
         for nbr in self.engine.graph.neighbors(nid):
             edge = self.engine.graph.edges[nid, nbr]
-            if edge.get("type") == edge_type:
+            if edge.get("type") == edge_type or edge.get(edge_type):
                 out.append(nbr)
         return out
 
@@ -95,54 +219,14 @@ class TopologicalLocalSearch:
         tol: float = 1e-5,
     ) -> Dict[str, float]:
         """Personalized PageRank esparso sobre o subgrafo induzido com conservação de massa."""
-        nodes = list(allowed_nodes)
-        n = len(nodes)
-        if n == 0:
-            return {}
-        if n == 1:
-            return {nodes[0]: 1.0}
-
-        total_teleport = sum(entrypoint_scores.get(nid, 0.0) for nid in nodes)
-        if total_teleport > 0:
-            v = {nid: entrypoint_scores.get(nid, 0.0) / total_teleport for nid in nodes}
-        else:
-            v = {nid: 1.0 / n for nid in nodes}
-
-        adj = {}
-        deg = {}
-        for u in nodes:
-            nbrs = [nbr for nbr in self.engine.graph.neighbors(u) if nbr in allowed_nodes]
-            adj[u] = nbrs
-            deg[u] = sum(float(self.engine.graph.edges[u, nbr].get("weight", 1.0)) for nbr in nbrs) if nbrs else 0.0
-
-
-        p = dict(v)
-        for _ in range(max_iter):
-            p_next = {nid: (1.0 - alpha) * v[nid] for nid in nodes}
-            dangling_sum = 0.0
-
-            for u in nodes:
-                if deg[u] > 0:
-                    share = (alpha * p[u]) / deg[u]
-                    for nbr in adj[u]:
-                        w = float(self.engine.graph.edges[u, nbr].get("weight", 1.0))
-                        p_next[nbr] += share * w
-                else:
-                    dangling_sum += alpha * p[u]
-
-            if dangling_sum > 0:
-                for nid in nodes:
-                    p_next[nid] += dangling_sum * v[nid]
-
-            diff = sum(abs(p_next[nid] - p[nid]) for nid in nodes)
-            p = p_next
-            if diff < tol:
-                break
-
-        max_v = max(p.values()) if p else 1.0
-        if max_v < 1e-9:
-            max_v = 1.0
-        return {nid: float(p[nid] / max_v) for nid in nodes}
+        return compute_local_ppr(
+            self.engine,
+            allowed_nodes,
+            entrypoint_scores,
+            alpha=alpha,
+            max_iter=max_iter,
+            tol=tol,
+        )
 
     def search_nodes(
         self,
@@ -182,7 +266,6 @@ class TopologicalLocalSearch:
         allowed.update(seq_extra)
 
         # Geodesic dynamic hops from query entrypoints
-        from collections import deque
         dynamic_hops: Dict[str, int] = {ep: 0 for ep in entrypoints if ep in allowed}
         q_bfs = deque((ep, 0) for ep in entrypoints if ep in allowed)
         while q_bfs:

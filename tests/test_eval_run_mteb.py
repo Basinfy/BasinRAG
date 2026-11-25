@@ -368,6 +368,8 @@ def test_mteb_wrapper_ranking_defaults_to_topology_free_rrf():
         "use_hop_prior": False,
         "use_multi_signal_drf": False,
         "expand_graph": False,
+        "use_topo_channel": False,
+        "topo_channel_beta": 0.0,
     }
 
 
@@ -380,7 +382,21 @@ def test_mteb_wrapper_experimental_topology_options_are_explicit():
         "use_hop_prior": True,
         "use_multi_signal_drf": True,
         "expand_graph": True,
+        "use_topo_channel": False,
+        "topo_channel_beta": 0.0,
     }
 
     wrapper._is_flat_index = True
     assert wrapper.effective_ranking_parameters["expand_graph"] is False
+
+    topo_wrapper = BasinRAGMTEBWrapper(SimpleNamespace(), ranking_mode="hybrid_topo_rrf")
+    assert topo_wrapper.effective_ranking_parameters == {
+        "ranking_mode": "hybrid_topo_rrf",
+        "use_hop_prior": False,
+        "use_multi_signal_drf": False,
+        "expand_graph": False,
+        "use_topo_channel": True,
+        "topo_channel_beta": 0.15,
+    }
+    topo_wrapper._is_flat_index = True
+    assert topo_wrapper.effective_ranking_parameters["use_topo_channel"] is False

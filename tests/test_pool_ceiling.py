@@ -3,7 +3,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import networkx as nx
-import numpy as np
 import pytest
 
 from basinrag.eval.metrics import ndcg_at_k

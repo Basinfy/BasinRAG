@@ -16,7 +16,7 @@ def download_and_unzip_beir_dataset(dataset_name: str, out_dir: str = ".basinrag
         if not os.path.exists(zip_path):
             url = f"{BEIR_DATASETS_URL}{dataset_name}.zip"
             print(f"Baixando dataset BEIR '{dataset_name}' de {url} ...")
-            with urllib.request.urlopen(url) as response, open(zip_path, 'wb') as out_file:
+            with urllib.request.urlopen(url, timeout=60) as response, open(zip_path, 'wb') as out_file:
                 out_file.write(response.read())
             
         print(f"Descompactando {zip_path}...")

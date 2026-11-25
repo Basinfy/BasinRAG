@@ -89,19 +89,33 @@ def _qasper_rows_from_official(papers: Dict[str, Any]) -> List[Dict[str, Any]]:
         qas = paper.get("qas") or []
         questions: List[str] = []
         question_ids: List[Optional[str]] = []
+        answers_list: List[Dict[str, Any]] = []
         if isinstance(qas, list):
             for qa in qas:
                 if not isinstance(qa, dict):
                     continue
                 questions.append(str(qa.get("question") or ""))
                 question_ids.append(qa.get("question_id"))
+                raw_answers = qa.get("answers") or []
+                answers_list.append({
+                    "answer": [
+                        ans.get("answer", ans) if isinstance(ans, dict) else ans
+                        for ans in raw_answers
+                    ]
+                    if isinstance(raw_answers, list)
+                    else []
+                })
         rows.append(
             {
                 "id": str(paper_id),
                 "title": paper.get("title") or "",
                 "abstract": paper.get("abstract") or "",
                 "full_text": {"section_name": names, "paragraphs": paragraphs},
-                "qas": {"question": questions, "question_id": question_ids},
+                "qas": {
+                    "question": questions,
+                    "question_id": question_ids,
+                    "answers": answers_list,
+                },
             }
         )
     return rows
@@ -145,15 +159,15 @@ def load_qasper(max_papers: Optional[int], max_queries: Optional[int], revision:
 
     if not revision:
         raise RuntimeError("Informe um commit imutável em --qasper-revision para validar o gate")
-    load_qasper.source = "huggingface"
-    load_qasper.dataset_revision = revision
+    setattr(load_qasper, "source", "huggingface")
+    setattr(load_qasper, "dataset_revision", revision)
     try:
         ds = load_dataset("allenai/qasper", split="validation", revision=revision)
     except Exception as first_err:
         try:
             ds = _load_official_qasper_v03()
-            load_qasper.source = "official_v0.3_json"
-            load_qasper.dataset_revision = QASPER_OFFICIAL_V03_SHA256
+            setattr(load_qasper, "source", "official_v0.3_json")
+            setattr(load_qasper, "dataset_revision", QASPER_OFFICIAL_V03_SHA256)
         except Exception as official_err:
             raise RuntimeError(
                 "QASPER validation indisponível; o gate não pode usar fallback "
@@ -291,6 +305,7 @@ def index_long_docs(rag: BasinRAG, corpus: Dict[str, str], chunk_size: int, chun
         for i, chunk in enumerate(chunks):
             texts_acc.append(chunk)
             meta_acc.append((doc_id, i, chunk, n_chunks))
+    embeddings: Any
     if texts_acc:
         embeddings = rag.ingestor.encoder.encode(
             texts_acc, batch_size=64, normalize_embeddings=True, show_progress_bar=True

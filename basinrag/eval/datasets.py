@@ -11,8 +11,8 @@ def load_faquad(cache_dir: str = ".basinrag/eval_cache") -> Dict:
     
     if not os.path.exists(cache_path):
         print("Baixando FaQuAD dev set...")
-        req = urllib.request.urlopen(FAQUAD_DEV_URL)
-        data = req.read().decode("utf-8")
+        with urllib.request.urlopen(FAQUAD_DEV_URL, timeout=60) as req:
+            data = req.read().decode("utf-8")
         with open(cache_path, "w", encoding="utf-8") as f:
             f.write(data)
             

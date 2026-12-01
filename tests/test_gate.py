@@ -477,3 +477,97 @@ def test_evaluate_system_skips_empty_qrels_and_reports_aggregate(capsys):
     output = capsys.readouterr().out
     assert "[hybrid_min] 1/3" in output
     assert "[hybrid_min] 3/3" in output
+
+
+def test_latency_quantiles_e2e_timing_and_full_pool_ce():
+    from types import SimpleNamespace
+    import networkx as nx
+    import numpy as np
+    from basinrag.eval.gate import latency_quantiles_ms, summarize_e2e_latency
+
+    assert latency_quantiles_ms([]) == {"mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0}
+    assert latency_quantiles_ms([7.0]) == {"mean_ms": 7.0, "p50_ms": 7.0, "p95_ms": 7.0, "max_ms": 7.0}
+    q = latency_quantiles_ms([10.0, 20.0, 30.0, 40.0])
+    assert q["p50_ms"] == pytest.approx(25.0)
+    assert q["max_ms"] == 40.0
+
+    summary = summarize_e2e_latency([20.0, 30.0], [5.0, 15.0])
+    assert summary["n_queries"] == 2
+    assert summary["total_e2e_ms"] == pytest.approx(35.0)
+    assert summarize_e2e_latency([], [])["n_queries"] == 0
+    with pytest.raises(ValueError, match="equal length"):
+        summarize_e2e_latency([1.0], [1.0, 2.0])
+
+    # Long-doc graph (2 chunks/doc -> non-flat) for timing + full-pool CE
+    graph = nx.Graph()
+    basins = {}
+    hits = []
+    for i in range(15):
+        doc = f"p{i:02d}"
+        for c in range(2):
+            nid = f"{doc}#c{c}"
+            graph.add_node(nid, text=f"text {doc} {c}", source=doc, chunk_index=c, metadata={"doc_id": doc})
+        tree = nx.DiGraph()
+        tree.add_nodes_from([f"{doc}#c0", f"{doc}#c1"])
+        basins[doc] = SimpleNamespace(rho_tree=tree)
+        hits.append({"id": f"{doc}#c0", "text": f"text {doc} 0", "score": float(15 - i)})
+
+    class _Hybrid:
+        def __init__(self):
+            self.calls = []
+
+        def search_nodes(self, query, emb, **kwargs):
+            self.calls.append(kwargs)
+            cap = int(kwargs.get("max_docs") or kwargs.get("top_k") or 10)
+            return list(hits[:cap])
+
+    class _Local:
+        def dense_hits(self, emb, top_k=10):
+            return list(hits[:top_k])
+
+    class _BM25:
+        def score(self, query, top_k=10):
+            return [(h["id"], h["score"]) for h in hits[:top_k]]
+
+    class _Encoder:
+        def encode(self, _text):
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+    class _Reranker:
+        def predict_scores(self, _query, passages):
+            return [100.0 if "p12" in p else -float(i) for i, p in enumerate(passages)]
+
+    hybrid = _Hybrid()
+    rag = SimpleNamespace(
+        engine=SimpleNamespace(graph=graph, basins=basins, bm25=_BM25()),
+        retriever=SimpleNamespace(_hybrid=hybrid, _local=_Local()),
+        ingestor=SimpleNamespace(encoder=_Encoder()),
+        _ensure_retriever=lambda **_kw: None,
+    )
+
+    with pytest.raises(ValueError, match="ce_pool_size"):
+        GateSearcher(rag, reranker=_Reranker(), ce_pool_size=0)
+
+    searcher = GateSearcher(rag, reranker=_Reranker(), ce_pool_size=15)
+    docs_ce, timing_ce = searcher.search_with_timing("query one", "hybrid_min_rerank", top_k=5)
+    assert docs_ce[0] == "p12"
+    assert hybrid.calls[-1]["document_pool"] is True
+    assert hybrid.calls[-1]["max_docs"] == 15
+    assert timing_ce["total_e2e_ms"] == pytest.approx(timing_ce["encode_ms"] + timing_ce["search_ms"])
+
+    # Cached encode preserves encode_ms; bm25_pure has 0 encode_ms
+    _, timing_cached = searcher.search_with_timing("query one", "hybrid_min", top_k=5)
+    assert timing_cached["encode_ms"] == pytest.approx(timing_ce["encode_ms"])
+    _, timing_bm25 = searcher.search_with_timing("query one", "bm25_pure", top_k=5)
+    assert timing_bm25["encode_ms"] == 0.0
+
+    metrics, _ = evaluate_system(
+        searcher,
+        {"q1": "query one", "q2": "query two"},
+        {"q1": {"p00"}, "q2": {"p01"}},
+        "hybrid_min",
+        top_k=5,
+        include_latency=True,
+    )
+    assert metrics["latency"]["n_queries"] == 2
+    assert metrics["latency"]["total_e2e_ms"] >= 0.0

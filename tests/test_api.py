@@ -541,3 +541,97 @@ def test_lifespan_recovers_failed_factory_as_unready(monkeypatch):
             with pytest.raises(server.HTTPException) as exc:
                 server.readyz()
             assert exc.value.status_code == 503
+
+
+def test_ws_chat_single_prompt_build_fast_path_and_abstention(client, monkeypatch):
+    class GraphStub:
+        def __init__(self):
+            self.nodes = {
+                "n1": {"text": "alpha evidence", "source": "docs/a.txt", "metadata": {"page": 2}},
+                "n2": {"text": "beta dropped", "source": "docs/b.txt", "metadata": {"page": 3}},
+            }
+
+        def __contains__(self, node_id):
+            return node_id in self.nodes
+
+    graph = GraphStub()
+
+    class FastPathRag:
+        def __init__(self, packet, *, budget_error=False):
+            self._loaded = True
+            self.packet = packet
+            self.budget_error = budget_error
+            self.budget_calls = 0
+            self.engine = SimpleNamespace(graph=graph, build_id="b-fast", close_stores=Mock())
+            self.config = SimpleNamespace(min_confidence=0.2, enable_background_l3=False)
+
+        async def abrief(self, query, search_type=None, top_k=None, filters=None):
+            return self.packet
+
+        def _budgeted_rag_prompts_with_refs(self, packet, question):
+            self.budget_calls += 1
+            if self.budget_error:
+                raise ValueError("budget exceeded")
+            return ("sys", f"user:{question}", {"n1"})
+
+        async def answer_stream(self, packet, question):
+            raise AssertionError("default answer_stream should not be called in fast path")
+            yield ""
+
+        def _ensure_llm(self):
+            class _LLM:
+                async def chat_stream(self, sys_prompt, user_prompt):
+                    yield "Answer citing [ref:n1]."
+
+            return _LLM()
+
+    # 1. Single prompt build + reference filtering + streamed LLM tokens
+    rag_ok = FastPathRag(
+        SimpleNamespace(hubs=["alpha"], neighbors=["beta"], node_ids=["n1", "n2"], confidence=0.9)
+    )
+    monkeypatch.setattr(server, "_rag_instance", rag_ok)
+    with client.websocket_connect("/chat") as ws:
+        ws.send_json({"query": "explain alpha"})
+        assert ws.receive_json()["type"] == "start"
+        refs_msg = ws.receive_json()
+        assert refs_msg["type"] == "references"
+        assert [r["ref_id"] for r in refs_msg["references"]] == ["n1"]
+        tok_msg = ws.receive_json()
+        assert tok_msg["type"] == "token" and "[ref:n1]" in tok_msg["text"]
+        assert ws.receive_json()["type"] == "done"
+    assert rag_ok.budget_calls == 1
+
+    # 2. Empty packet abstention
+    rag_empty = FastPathRag(SimpleNamespace(hubs=[], neighbors=[], node_ids=[], confidence=0.0))
+    monkeypatch.setattr(server, "_rag_instance", rag_empty)
+    with client.websocket_connect("/chat") as ws:
+        ws.send_json({"query": "missing topic"})
+        assert ws.receive_json()["type"] == "start"
+        assert ws.receive_json()["type"] == "references"
+        tok = ws.receive_json()
+        assert tok["type"] == "token" and "Nenhum trecho recuperado" in tok["text"]
+        assert ws.receive_json()["type"] == "done"
+
+    # 3. Low-confidence abstention
+    rag_low = FastPathRag(SimpleNamespace(hubs=["weak"], neighbors=[], node_ids=["n1"], confidence=0.05))
+    monkeypatch.setattr(server, "_rag_instance", rag_low)
+    with client.websocket_connect("/chat") as ws:
+        ws.send_json({"query": "ambiguous"})
+        assert ws.receive_json()["type"] == "start"
+        assert ws.receive_json()["type"] == "references"
+        tok = ws.receive_json()
+        assert tok["type"] == "token" and "suficientemente relevante" in tok["text"]
+        assert ws.receive_json()["type"] == "done"
+
+    # 4. Prompt budget ValueError propagates cleanly as WS error
+    rag_err = FastPathRag(
+        SimpleNamespace(hubs=["alpha"], neighbors=[], node_ids=["n1"], confidence=0.9),
+        budget_error=True,
+    )
+    monkeypatch.setattr(server, "_rag_instance", rag_err)
+    with client.websocket_connect("/chat") as ws:
+        ws.send_json({"query": "huge question"})
+        assert ws.receive_json()["type"] == "start"
+        assert ws.receive_json()["type"] == "references"
+        err = ws.receive_json()
+        assert err["type"] == "error" and err["code"] == "generation_failed"

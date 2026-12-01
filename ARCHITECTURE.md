@@ -13,7 +13,7 @@ graph TD
         B --> C[Segmentação sequencial φ — O(N)]
         C --> D[FAISS persistido — faiss.index]
         C --> E[BM25 CSR vetorizado]
-        C --> F[basins.json único — mapa de briefing]
+        C --> F[basins/basins.json único — mapa de briefing]
     end
     subgraph Query
         Q[Query] --> R[Router global / hybrid / local]
@@ -50,7 +50,7 @@ Em corpora **flat** (1 documento = 1 nó, caso SciFact), cada nó é sua própri
 * **Esparso (`basinrag/indexer/bm25.py`):** BM25 vetorizado em CSR NumPy ($k_1=1.2$, $b=0.75$) sem duplicar `postings` em dicionários Python redundantes quando compilado em CSR, usando `np.argpartition` para seleção top-$k$ e tokenização multilíngue + subtokens simétricos de código (`camelCase`/`snake_case`). Em índices long-doc, executa expansão léxica por **pseudo-relevância TF\*IDF** (não RM3 probabilístico).
 * **Denso (`basinrag/core/vector_index.py`):** `BAAI/bge-base-en-v1.5` (768d, L2), FAISS `FlatIP` se $N \le 2048$, senão `IndexHNSWFlat` (`M=32`, `efConstruction=80`, `efSearch=256`). O índice FAISS é **persistido em disco** (`faiss.index` + `faiss_ids.json`) no snapshot e carregado diretamente no boot (com fallback automático de reconstrução em snapshots legados).
 * **Níveis de contexto:** L0 texto do chunk; L1 top keywords; L2 primeira sentença ($\le 280$ chars); L3 resumos opcionais de bacia gerados por LLM em background (`BASINRAG_ENABLE_BACKGROUND_L3=false` por padrão; timeout configurável via `BASINRAG_LLM_TIMEOUT`).
-* **Persistência compacta (`basinrag/persistence.py`):** snapshots imutáveis em `storage_dir/builds/<build_id>/` contendo `graph.json`, `embeddings.npz`, `faiss.index`, `faiss_ids.json`, `bm25.json`, arquivo único compacto `basins.json` (eliminando milhares de arquivos `basins/*.json` e duplicação de texto em disco; mantém leitura retrocompatível de builds v3 legados), stores SQLite (`DiskKVStore`) com paginação keyset e manifesto SHA-256 publicado atomicamente via `os.replace` em `current.json`. `load_topology()` valida checksums e desserializa em **passagem única**.
+* **Persistência compacta (`basinrag/core/persistence.py`):** snapshots imutáveis em `storage_dir/builds/<build_id>/` contendo `graph.json`, `embeddings.npz`, `faiss.index`, `faiss_ids.json`, `bm25.json`, arquivo único compacto `basins/basins.json` (eliminando milhares de arquivos `basins/*.json` e duplicação de texto em disco; mantém leitura retrocompatível de builds v3 legados), stores SQLite (`DiskKVStore`) com paginação keyset e manifesto SHA-256 publicado atomicamente via `os.replace` em `current.json`. `load_topology()` valida checksums e desserializa em **passagem única**.
 
 ## 4. Pipeline de recuperação
 
@@ -92,5 +92,5 @@ Daemon opcional Draft → Critique → Refine para L3 (`BASINRAG_ENABLE_BACKGROU
 ## 7. Complexidade (ordem de grandeza)
 
 * **Construção de bacias / $\rho$-trees:** estritamente **$O(N)$** no número de chunks (segmentação linear + DFS 3-estados $O(N)$ + indexação direta de membros por bacia).
-* **Boot / cold-start:** carregamento em passagem única de `graph.json`, `basins.json`, `bm25.json` e `faiss.index` persistido (sem reconstrução HNSW no startup).
+* **Boot / cold-start:** carregamento em passagem única de `graph.json`, `basins/basins.json`, `bm25.json` e `faiss.index` persistido (sem reconstrução HNSW no startup).
 * **Query:** `index_is_flat()` em $O(1)$ cacheado; BM25 CSR com `np.argpartition`; FAISS `FlatIP`/`HNSW`; fusão RRF sobre `candidate_k`; pré-filtragem vetorizada em passagem única. O custo dominante em CPU continua sendo o forward pass do encoder denso (~37–46 ms/query em `bge-base-en-v1.5`).

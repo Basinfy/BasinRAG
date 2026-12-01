@@ -26,6 +26,8 @@ from .core.persistence import BasinPersistence
 from .core.vector_index import VectorIndex
 from .core.llm import UniversalLLM
 from .indexer.ingestor import (
+    _SKIP_DIRS,
+    _SUPPORTED_EXTS,
     ADAPTIVE_THRESHOLD_CHARS,
     CHUNK_POLICY_VERSION,
     LONGDOC_LEAF_OVERLAP,
@@ -429,8 +431,8 @@ class BasinRAG:
         )
 
     def _inventory_sync_sources(self, root: str) -> dict[str, str]:
-        supported = {".txt", ".md", ".markdown", ".pdf"}
-        skipped = {".git", ".basinrag", "__pycache__", "node_modules", ".venv", "venv"}
+        supported = _SUPPORTED_EXTS
+        skipped = _SKIP_DIRS
         filepaths = []
         errors = []
 
@@ -970,6 +972,8 @@ class BasinRAG:
                 self.summarizer.engine = candidate
                 self.retriever = None
                 self._loaded = True
+            if old_engine is not candidate and hasattr(old_engine, "close_stores"):
+                old_engine.close_stores()
             return incoming_count
         except Exception:
             candidate.close_stores()

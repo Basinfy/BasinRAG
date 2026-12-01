@@ -20,7 +20,7 @@ BasinRAG indexes PDF, Markdown, TXT, and Python (`.py`, AST symbol-aware) docume
 | Local hybrid retrieval | Vectorized CSR BM25 finds exact terms and code identifiers; persisted FAISS (`FlatIP` / `HNSW`) finds semantic matches; weighted RRF fuses their ranks. |
 | Briefing structure | Contiguous section slices ("basins") supply ordered sibling context around retrieved seeds, compacted to token budgets via `SubmodularBudgetPacker` and deduplication. |
 | Local incremental indexing | Zero LLM calls required at index time. `ingest()` and `sync()` update only added, modified, or removed sources while reusing untouched nodes and embeddings. |
-| Compact atomic snapshots | Immutable generations under `.basinrag/builds/<build_id>/` store a single `basins.json`, persisted `faiss.index`, and SHA-256 manifests published via `current.json` and loaded in a single pass. |
+| Compact atomic snapshots | Immutable generations under `.basinrag/builds/<build_id>/` store a single `basins/basins.json`, persisted `faiss.index`, and SHA-256 manifests published via `current.json` and loaded in a single pass. |
 
 `experimental_topology` and `hybrid_topo_rrf` are opt-in ranking modes. Neither is the production default; on controlled QASPER ablations, topology did not clear the project's pre-registered `+0.01` nDCG@10 gate threshold.
 
@@ -33,7 +33,7 @@ graph TD
         B --> C[Sequential cosine-drop segments — O(N)]
         C --> D[Persisted FAISS index]
         C --> E[Vectorized CSR BM25]
-        C --> F[Single-file basins.json — briefing map]
+        C --> F[Single-file basins/basins.json — briefing map]
     end
     subgraph Query
         Q[Query] --> R[BM25 + FAISS — single filter pass]
@@ -65,7 +65,7 @@ rag.ingest("./my_documents")
 docs = rag.query("What is the core working principle?", top_k=5)
 ```
 
-The current reader supports both the compact single-file `basins.json` + persisted `faiss.index` v3 builds and legacy v3 `basins/*.json` snapshots (with automatic FAISS rebuild fallback if absent). Pre-v3 legacy indexes are left untouched; rebuild from original sources into a new, empty `.basinrag` directory before switching over:
+The current reader supports both the compact single-file `basins/basins.json` + persisted `faiss.index` v3 builds and legacy v3 `basins/*.json` snapshots (with automatic FAISS rebuild fallback if absent). Pre-v3 legacy indexes are left untouched; rebuild from original sources into a new, empty `.basinrag` directory before switching over:
 
 ```bash
 basinrag reindex ./my_documents --storage-dir ./.basinrag

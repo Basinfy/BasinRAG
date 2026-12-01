@@ -52,7 +52,7 @@ Use `basinrag reindex /srv/basinrag/documents --storage-dir /srv/basinrag/.basin
 
 ### Layout de snapshot e cold-start
 
-Cada gravação constrói uma geração em staging dentro de `builds/<build_id>/`, grava um único arquivo compacto **`basins.json`** (sem explosão de milhares de arquivos `basins/*.json` e sem duplicar texto em disco), persiste **`faiss.index`** + **`faiss_ids.json`** (evitando reconstruir HNSW no startup), valida checksums SHA-256 e publica `current.json` atomicamente via `os.replace`.
+Cada gravação constrói uma geração em staging dentro de `builds/<build_id>/`, grava um único arquivo compacto **`basins/basins.json`** (sem explosão de milhares de arquivos `basins/*.json` e sem duplicar texto em disco), persiste **`faiss.index`** + **`faiss_ids.json`** (evitando reconstruir HNSW no startup), valida checksums SHA-256 e publica `current.json` atomicamente via `os.replace`.
 
 Na inicialização, `load_topology()` valida e desserializa o snapshot em **passagem única** e carrega o `faiss.index` diretamente (com leitura retrocompatível para builds v3 antigos com `basins/*.json` e reconstrução automática de FAISS quando ausente). Um escritor por vez é permitido (`FileLock`); consultas existentes permanecem presas ao snapshot capturado durante a publicação, e a geração anterior é retida para rollback. Faça backup/restaure o diretório inteiro como conjunto.
 

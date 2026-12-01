@@ -27,7 +27,7 @@ As bacias definem a **vizinhança de contexto** para o briefing (hubs, vizinhos 
 | **Indexação incremental sem LLM** | Sem extração de entidades / resumos de comunidade na ingestão; `ingest()` e `sync()` processam apenas fontes novas, alteradas ou removidas, preservando nós/embeddings intactos. |
 | **Híbrido lexical + denso** | BM25 CSR vetorizado em termos raros/IDs; FAISS persistido em paráfrase; RRF ponderado funde os ranks. |
 | **Briefing estruturado** | Fatias sequenciais ("bacias") fornecem vizinhos ordenados, compactados por `SubmodularBudgetPacker` e deduplicação. |
-| **Snapshot local compacto e atômico** | Builds em `.basinrag/builds/<build_id>/` com arquivo único `basins.json`, `faiss.index` persistido, checksums SHA-256 e carregamento em passagem única. |
+| **Snapshot local compacto e atômico** | Builds em `.basinrag/builds/<build_id>/` com arquivo único `basins/basins.json`, `faiss.index` persistido, checksums SHA-256 e carregamento em passagem única. |
 
 ---
 
@@ -40,7 +40,7 @@ graph TD
         B --> C[Segmentação sequencial por cosseno — O(N)]
         C --> D[FAISS persistido]
         C --> E[BM25 CSR vetorizado]
-        C --> F[basins.json único — mapa de briefing]
+        C --> F[basins/basins.json único — mapa de briefing]
     end
     subgraph Query
         Q[Query] --> R[Router: global / hybrid / local]
@@ -72,7 +72,7 @@ python -m basinrag.eval.run_gate --output results/runs/gate-$(Get-Date -Format '
 - RRF híbrido como padrão de produção; `hybrid_topo_rrf` e `experimental_topology` são opt-in
 - Bacias (fatias sequenciais contíguas de 3–30 chunks) + `SubmodularBudgetPacker` + `prune_redundant_texts()` para briefing orçamentado
 - Ingestão nativa de `.py` por AST, mapeamento robusto de página em PDF e filtro de metadados em passagem única
-- Persistência atômica compacta (`basins.json` único + `faiss.index` persistido + load em passagem única) e `ingest`/`sync` incrementais
+- Persistência atômica compacta (`basins/basins.json` único + `faiss.index` persistido + load em passagem única) e `ingest`/`sync` incrementais
 - FastAPI `POST /query` e WebSocket `/chat` (sem prefixo `/v2`) com semáforo configurável (`BASINRAG_MAX_CONCURRENCY`) e L3 opcional em background
 
 ### Em relação a outros paradigmas
@@ -109,7 +109,7 @@ basinrag chat
 basinrag serve --host 127.0.0.1 --port 8000
 ```
 
-O leitor atual abre tanto builds v3 compactos (`basins.json` + `faiss.index`) quanto snapshots v3 anteriores (`basins/*.json`, com fallback de reconstrução FAISS). Para migrar índices pré-v3, reindexe as fontes originais em destino novo/vazio mantendo o diretório anterior para rollback:
+O leitor atual abre tanto builds v3 compactos (`basins/basins.json` + `faiss.index`) quanto snapshots v3 anteriores (`basins/*.json`, com fallback de reconstrução FAISS). Para migrar índices pré-v3, reindexe as fontes originais em destino novo/vazio mantendo o diretório anterior para rollback:
 
 ```bash
 basinrag reindex ./meus_documentos --storage-dir ./.basinrag

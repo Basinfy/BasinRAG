@@ -67,12 +67,15 @@ class BasinTopologyEngine:
         self._mutation_version: int = 0
         self._flat_cache_key: Optional[Tuple[int, int, int, int]] = None
         self._flat_cache_value: Optional[bool] = None
+        setattr(self.graph, "_basinrag_version", self._mutation_version)
 
     def invalidate_caches(self) -> None:
         """Invalidate cached topology flags after graph/basin mutations."""
         self._mutation_version += 1
         self._flat_cache_key = None
         self._flat_cache_value = None
+        if self.graph is not None:
+            setattr(self.graph, "_basinrag_version", self._mutation_version)
 
     def _flat_state_key(self) -> Tuple[int, int, int, int]:
         return (

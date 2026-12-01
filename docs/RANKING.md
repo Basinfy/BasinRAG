@@ -25,7 +25,7 @@ Flags aditivas:
 
 ## Dois caminhos de índice
 
-O retriever escolhe constantes a partir da geometria do índice via `index_is_flat()` (cacheado em **$O(1)$** no `TopologyEngine`): um nó por documento versus folhas fatiadas. `hybrid_rrf` e `hybrid_topo_rrf` compartilham exatamente os mesmos artefatos de snapshot (`basins.json` único + `faiss.index` persistido), mantendo `experimental_topology` isolado.
+O retriever escolhe constantes a partir da geometria do índice via `index_is_flat()` (cacheado em **$O(1)$** no `TopologyEngine`): um nó por documento versus folhas fatiadas. `hybrid_rrf` e `hybrid_topo_rrf` compartilham exatamente os mesmos artefatos de snapshot (`basins/basins.json` único + `faiss.index` persistido), mantendo `experimental_topology` isolado.
 
 | | Flat (SciFact) | Long-doc (QASPER / papers) |
 |---|---|---|

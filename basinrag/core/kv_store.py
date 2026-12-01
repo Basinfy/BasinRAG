@@ -212,7 +212,18 @@ class DiskKVStore:
                 self.conn.commit()
             except Exception:
                 pass
-            self.conn.close()
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        conn = getattr(self, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def __contains__(self, key: str) -> bool:
         with self._lock:

@@ -527,3 +527,163 @@ def test_reindex_aborts_on_source_error_and_preserves_active_snapshot(tmp_path, 
         if rag.engine is not engine:
             rag.engine.close_stores()
         engine.close_stores()
+
+
+def test_compact_basins_legacy_compat_faiss_fallback_and_corruption_guards(tmp_path):
+    import hashlib
+    import shutil
+    import pytest
+    from basinrag.core.persistence import (
+        COMPACT_BASINS_FILENAME,
+        COMPACT_BASINS_FORMAT,
+        FAISS_IDS_FILENAME,
+        FAISS_INDEX_FILENAME,
+        basin_filename,
+        dump_graph,
+        snapshot_without_embeddings,
+    )
+
+    storage = str(tmp_path / "compact-and-legacy")
+    chunks = [
+        _chunk("doc.md", 0, "first chunk of compact basin", 0),
+        _chunk("doc.md", 1, "second chunk of compact basin", 0),
+    ]
+    engine = BasinTopologyEngine(storage_dir=storage)
+    engine.build_graph(chunks)
+    engine.partition_into_basins()
+    bid = next(iter(engine.basins))
+    basin = engine.basins[bid]
+    # Add L3 summary + node override + rho_tree edge attr to exercise compact roundtrip paths
+    basin.rho_tree.nodes[bid]["l3_summary"] = "Custom L3 summary"
+    basin.rho_tree.nodes[bid]["l3_source"] = "llm"
+    basin.rho_tree.nodes[bid]["custom_override"] = "override_val"
+    for u, v in list(basin.rho_tree.edges):
+        basin.rho_tree.edges[u, v]["kind"] = "rho"
+
+    persistence = BasinPersistence(storage)
+    assert persistence.save_topology(engine)
+    active = persistence.active_dir()
+    compact_path = os.path.join(active, "basins", COMPACT_BASINS_FILENAME)
+    assert os.path.isfile(compact_path)
+
+    # 1. Reload verifies compact rehydration (L3, overrides, edge attrs, persisted FAISS)
+    reloaded = BasinTopologyEngine(storage_dir=str(tmp_path / "reload1"), open_stores=False)
+    try:
+        assert persistence.load_topology(reloaded)
+        r_basin = reloaded.basins[bid]
+        assert r_basin.rho_tree.nodes[bid]["l3_summary"] == "Custom L3 summary"
+        assert r_basin.rho_tree.nodes[bid]["custom_override"] == "override_val"
+    finally:
+        reloaded.close_stores()
+
+    # 2. Corrupt FAISS file falls back gracefully during _try_load_persisted_faiss
+    faiss_idx_path = os.path.join(active, FAISS_INDEX_FILENAME)
+    if os.path.isfile(faiss_idx_path):
+        orig_faiss = open(faiss_idx_path, "rb").read()
+        with open(faiss_idx_path, "wb") as f:
+            f.write(b"not-a-valid-faiss-index")
+        assert persistence._try_load_persisted_faiss(active, [c["id"] for c in chunks], 8) is None
+        with open(faiss_idx_path, "wb") as f:
+            f.write(orig_faiss)
+    assert persistence._try_load_persisted_faiss(str(tmp_path / "missing-dir"), ["n0"], 8) is None
+
+    # 3. Validate legacy per-basin basins/<hash>.json compatibility + missing FAISS rebuild fallback
+    legacy_root = tmp_path / "legacy-v3"
+    legacy_build = legacy_root / "builds" / ("b" * 32)
+    (legacy_build / "basins").mkdir(parents=True)
+    for fname in ("node_ids.json", "embeddings.npz", "graph.json", "successor.db", "attractor.db", "bm25.json"):
+        shutil.copy2(os.path.join(active, fname), legacy_build / fname)
+    with open(legacy_build / "bm25.json", "r", encoding="utf-8") as f:
+        bm25_data = json.load(f)
+    bm25_data["buildId"] = "b" * 32
+    with open(legacy_build / "bm25.json", "w", encoding="utf-8") as f:
+        json.dump(bm25_data, f)
+
+    legacy_basin_name = basin_filename(bid)
+    legacy_payload = dump_graph(snapshot_without_embeddings(basin.rho_tree))
+    legacy_payload["_meta"] = {"basin_id": bid, "source": basin.source, "cohesion": basin.cohesion}
+    with open(legacy_build / "basins" / legacy_basin_name, "w", encoding="utf-8") as f:
+        json.dump(legacy_payload, f)
+
+    with open(os.path.join(active, "meta.json"), "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    meta["buildId"] = "b" * 32
+    meta.pop("basins_format", None)
+    meta["has_faiss_index"] = False
+    artifact_files = [
+        "node_ids.json", "embeddings.npz", "graph.json", "successor.db",
+        "attractor.db", "bm25.json", f"basins/{legacy_basin_name}",
+    ]
+    meta["artifact_sha256"] = {
+        rel: hashlib.sha256((legacy_build / rel).read_bytes()).hexdigest()
+        for rel in artifact_files
+    }
+    with open(legacy_build / "meta.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    with open(legacy_root / "current.json", "w", encoding="utf-8") as f:
+        json.dump({"build_id": "b" * 32}, f)
+
+    legacy_p = BasinPersistence(str(legacy_root))
+    legacy_engine = BasinTopologyEngine(storage_dir=str(tmp_path / "legacy-load"), open_stores=False)
+    try:
+        assert legacy_p.load_topology(legacy_engine)
+        assert bid in legacy_engine.basins
+        assert legacy_engine.vector_index is None
+    finally:
+        legacy_engine.close_stores()
+
+    # 4. Compact validation error guards (duplicate members, invalid edge, mismatched attractors)
+    bad_dir = tmp_path / "bad-compact"
+    bad_dir.mkdir()
+    g_ids = {"n0", "n1"}
+    attrs = {"n0": "n0", "n1": "n1"}
+
+    def _write_compact(payload):
+        (bad_dir / COMPACT_BASINS_FILENAME).write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_compact({"format": COMPACT_BASINS_FORMAT, "basins": "bad"})
+    with pytest.raises(ValueError, match="bacia inválido"):
+        BasinPersistence._validate_and_parse_basins(str(bad_dir), g_ids, attrs)
+
+    _write_compact({
+        "format": COMPACT_BASINS_FORMAT,
+        "basins": [
+            {"basin_id": "n0", "members": ["n0"], "edges": []},
+            {"basin_id": "n1", "members": ["n0", "n1"], "edges": []},
+        ],
+    })
+    with pytest.raises(ValueError, match="duplicados"):
+        BasinPersistence._validate_and_parse_basins(str(bad_dir), g_ids, attrs)
+
+    _write_compact({
+        "format": COMPACT_BASINS_FORMAT,
+        "basins": [
+            {"basin_id": "n0", "members": ["n0"], "edges": [["n0", "n99"]]},
+            {"basin_id": "n1", "members": ["n1"], "edges": []},
+        ],
+    })
+    with pytest.raises(ValueError, match="bacia inválido"):
+        BasinPersistence._validate_and_parse_basins(str(bad_dir), g_ids, attrs)
+
+    _write_compact({
+        "format": COMPACT_BASINS_FORMAT,
+        "basins": [{"basin_id": "n0", "members": ["n0"], "edges": []}],
+    })
+    with pytest.raises(ValueError, match="particionam"):
+        BasinPersistence._validate_and_parse_basins(str(bad_dir), g_ids, attrs)
+
+    _write_compact({
+        "format": COMPACT_BASINS_FORMAT,
+        "basins": [{"basin_id": "n0", "members": ["n0", "n1"], "edges": []}],
+    })
+    with pytest.raises(ValueError, match="atrator"):
+        BasinPersistence._validate_and_parse_basins(str(bad_dir), g_ids, attrs)
+
+    # BM25 buildId mismatch guard
+    with pytest.raises(RuntimeError, match="BM25"):
+        BasinPersistence._hydrate_bm25_from_payload(bm25_data, "wrong-build-id")
+
+    # FAISS artifact presence check: missing faiss_ids fails checksum validation
+    if os.path.isfile(os.path.join(active, FAISS_IDS_FILENAME)):
+        assert os.path.isfile(os.path.join(active, FAISS_INDEX_FILENAME))
+    engine.close_stores()

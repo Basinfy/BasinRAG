@@ -87,10 +87,11 @@ def sequential_successor_adaptive(
 
 
 def detect_attractors(successor: Dict[str, Optional[str]]) -> Dict[str, str]:
-    """Map every node to its attractor using Floyd's tortoise-and-hare algorithm.
+    """Map every node to its attractor using iterative 3-state path tracking (DFS).
 
-    O(|V|) time and O(1) auxiliary space per chain (vs O(|V|) stack in DFS).
-    Cycles are canonicalized by lexicographic minimum for stable attractor IDs.
+    Runs in O(|V|) time and O(|V|) auxiliary space across all nodes (tracking
+    unvisited, on-current-path, and resolved states). Cycles are canonicalized
+    by lexicographic minimum for stable attractor IDs.
     """
     resolved: Dict[str, str] = {}
 
@@ -166,10 +167,12 @@ def rho_parent_child(
     successor: Dict[str, Optional[str]],
     members: Iterable[str],
 ) -> List[Tuple[str, str]]:
-    """Directed tree edges parent → child (φ inverse inside the basin)."""
-    member_set = set(members)
+    """Directed tree edges parent → child (φ inverse inside the basin) in O(|members|)."""
+    ordered_members = list(dict.fromkeys(members))
+    member_set = set(ordered_members)
     edges: List[Tuple[str, str]] = []
-    for child, parent in successor.items():
-        if child in member_set and parent in member_set:
+    for child in ordered_members:
+        parent = successor.get(child)
+        if parent is not None and parent in member_set:
             edges.append((parent, child))
     return edges

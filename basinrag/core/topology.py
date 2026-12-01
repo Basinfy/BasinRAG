@@ -1,7 +1,7 @@
 import networkx as nx
 import numpy as np
 from collections import defaultdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from ..logging_config import setup_logging
 
 logger = setup_logging()
@@ -25,12 +25,11 @@ class TopologicalBasin:
         self.source: str = ""
         self.cohesion: float = 1.0
 
-    def add_node(self, node_id: str, hops: int, data: Dict):
-        payload = {k: v for k, v in data.items() if k != "embedding"}
-        payload["hops"] = hops
-        self.rho_tree.add_node(node_id, **payload)
-        if "embedding" in data:
-            self.rho_tree.nodes[node_id]["embedding"] = data["embedding"]
+    def add_node(self, node_id: str, hops: int, data: Dict[str, Any]) -> None:
+        self.rho_tree.add_node(node_id)
+        attrs = self.rho_tree.nodes[node_id]
+        attrs.update(data)
+        attrs["hops"] = hops
 
 
 class BasinTopologyEngine:
@@ -65,6 +64,42 @@ class BasinTopologyEngine:
         self.encoder_model: str = ""
         self.build_id: str = ""
         self.index_metadata: Dict[str, Any] = {}
+        self._mutation_version: int = 0
+        self._flat_cache_key: Optional[Tuple[int, int, int, int]] = None
+        self._flat_cache_value: Optional[bool] = None
+
+    def invalidate_caches(self) -> None:
+        """Invalidate cached topology flags after graph/basin mutations."""
+        self._mutation_version += 1
+        self._flat_cache_key = None
+        self._flat_cache_value = None
+
+    def _flat_state_key(self) -> Tuple[int, int, int, int]:
+        return (
+            id(self.graph),
+            self.graph.number_of_nodes(),
+            len(self.basins),
+            self._mutation_version,
+        )
+
+    def is_flat(self) -> bool:
+        """Return True for 1:1 flat corpora (cached O(1) lookup between mutations)."""
+        key = self._flat_state_key()
+        if self._flat_cache_key == key and self._flat_cache_value is not None:
+            return self._flat_cache_value
+        n = key[1]
+        if n == 0:
+            result = True
+        elif key[2] < max(1, int(0.9 * n)):
+            result = False
+        else:
+            result = all(
+                int(data.get("chunk_index", 0) or 0) == 0
+                for _, data in self.graph.nodes(data=True)
+            )
+        self._flat_cache_key = key
+        self._flat_cache_value = result
+        return result
 
     def close_stores(self) -> None:
         for store in (getattr(self, "successor", None), getattr(self, "attractor_of", None)):
@@ -98,6 +133,85 @@ class BasinTopologyEngine:
         self.bm25 = None
         self.build_id = ""
         self.index_metadata = {}
+        self.invalidate_caches()
+
+    def remove_sources(self, sources: Iterable[str]) -> int:
+        """Incrementally remove all nodes, edges, KV entries, and basins for ``sources``.
+
+        Nodes, edges, successor links, and basins belonging solely to unrelated
+        sources remain untouched. Returns the number of removed nodes.
+        """
+        source_set = {str(s) for s in sources}
+        if not source_set or self.graph.number_of_nodes() == 0:
+            return 0
+
+        removed_nodes: List[str] = []
+        affected_basins: set[str] = set()
+        for nid, data in self.graph.nodes(data=True):
+            if str(data.get("source", "")) in source_set:
+                removed_nodes.append(nid)
+                bid = str(data.get("basin_id", "") or "")
+                if bid:
+                    affected_basins.add(bid)
+
+        if not removed_nodes:
+            return 0
+
+        removed_set = set(removed_nodes)
+        for nid in removed_set:
+            if nid in self.basins:
+                affected_basins.add(nid)
+        for bid, basin in self.basins.items():
+            if getattr(basin, "source", "") in source_set:
+                affected_basins.add(bid)
+
+        # Remove nodes and all incident edges from the main graph.
+        self.graph.remove_nodes_from(removed_nodes)
+
+        # Clean up functional successor / attractor KV entries when writable.
+        for store in (self.successor, self.attractor_of):
+            if store is None or getattr(store, "read_only", False):
+                continue
+            if hasattr(store, "pop"):
+                for nid in removed_nodes:
+                    store.pop(nid, None)
+
+        # Update only affected basins; untouched basins remain completely intact.
+        for bid in affected_basins:
+            target_basin = self.basins.get(bid)
+            if target_basin is None:
+                continue
+            drop = [n for n in target_basin.rho_tree.nodes if n in removed_set]
+            if drop:
+                target_basin.rho_tree.remove_nodes_from(drop)
+            if target_basin.rho_tree.number_of_nodes() == 0:
+                self.basins.pop(bid, None)
+                continue
+            remaining = list(target_basin.rho_tree.nodes)
+            srcs = {
+                str(self.graph.nodes[n].get("source", ""))
+                for n in remaining
+                if n in self.graph
+            }
+            target_basin.source = next(iter(srcs)) if len(srcs) == 1 else ""
+            target_basin.cohesion = self._cohesion(remaining)
+            if bid in removed_set:
+                new_attr = min(remaining)
+                self.basins.pop(bid, None)
+                target_basin.attractor_id = new_attr
+                self.basins[new_attr] = target_basin
+                attr_writable = (
+                    self.attractor_of is not None
+                    and not getattr(self.attractor_of, "read_only", False)
+                )
+                for n in remaining:
+                    if n in self.graph:
+                        self.graph.nodes[n]["basin_id"] = new_attr
+                    if attr_writable:
+                        self.attractor_of[n] = new_attr
+
+        self.invalidate_caches()
+        return len(removed_nodes)
 
     def build_graph(self, chunks: List[Dict[str, Any]]):
         """Rebuild from chunks. Always clears first so re-ingest cannot append."""
@@ -154,8 +268,13 @@ class BasinTopologyEngine:
         if hasattr(self.successor, "set_many"):
             self.successor.set_many(successor_dict)
         else:
-            for k, v in successor_dict.items():
-                self.successor[k] = v
+            if isinstance(self.successor, dict):
+                self.successor.clear()
+                self.successor.update(successor_dict)
+            else:
+                for k, v in successor_dict.items():
+                    self.successor[k] = v
+        self.invalidate_caches()
 
     MAX_SEMANTIC_DEGREE = 5
     SEMANTIC_SIM_THRESHOLD = 0.85
@@ -274,6 +393,7 @@ class BasinTopologyEngine:
         logger.info("Criando bacias de atracao (grafo funcional)...")
         if not self.graph.nodes:
             self.basins = {}
+            self.invalidate_caches()
             return
 
         if not self.successor:
@@ -292,10 +412,19 @@ class BasinTopologyEngine:
                 for k, v in succ_dict.items():
                     self.successor[k] = v
 
-        succ_map = dict(self.successor.items()) if hasattr(self.successor, "items") else dict(self.successor)
+        if isinstance(self.successor, dict):
+            succ_map: Dict[str, Optional[str]] = self.successor
+        elif hasattr(self.successor, "iter_items"):
+            succ_map = dict(self.successor.iter_items())
+        else:
+            succ_map = dict(self.successor.items())
+
         attr_dict = detect_attractors(succ_map)
         if hasattr(self.attractor_of, "set_many"):
             self.attractor_of.set_many(attr_dict)
+        elif isinstance(self.attractor_of, dict):
+            self.attractor_of.clear()
+            self.attractor_of.update(attr_dict)
         else:
             for k, v in attr_dict.items():
                 self.attractor_of[k] = v
@@ -303,50 +432,60 @@ class BasinTopologyEngine:
         groups = members_by_attractor(attr_dict)
         preserve_l3 = preserve_l3 or {}
 
+        has_nonzero_chunk = False
+        graph_nodes = self.graph.nodes
         for nid, data in self.graph.nodes(data=True):
             attr = attr_dict.get(nid, nid)
             data["basin_id"] = attr
             data["hops"] = hops.get(nid, 0)
+            if not has_nonzero_chunk and int(data.get("chunk_index", 0) or 0) != 0:
+                has_nonzero_chunk = True
+
+        from ..indexer.condensation import basin_l3_label
 
         self.basins = {}
         for attr, members in groups.items():
-            valid_members_for_src = [n for n in members if self.graph.has_node(n)]
-            if not valid_members_for_src:
+            valid_members = [n for n in members if n in graph_nodes]
+            if not valid_members:
                 continue
             basin = TopologicalBasin(attr)
-            srcs = {self.graph.nodes[n].get("source", "") for n in valid_members_for_src}
+            srcs = {graph_nodes[n].get("source", "") for n in valid_members}
             basin.source = next(iter(srcs)) if len(srcs) == 1 else ""
-            
-            valid_members = []
-            for nid in valid_members_for_src:
+
+            for nid in valid_members:
+                node_data = graph_nodes[nid]
                 hop = hops.get(nid, 0)
-                self.graph.nodes[nid]["hops"] = hop
-                valid_members.append(nid)
-                basin.add_node(nid, hop, dict(self.graph.nodes[nid]))
-                
+                node_data["hops"] = hop
+                basin.add_node(nid, hop, node_data)
+
             for parent, child in rho_parent_child(succ_map, valid_members):
                 basin.rho_tree.add_edge(parent, child)
             basin.cohesion = self._cohesion(valid_members)
             if basin.rho_tree.has_node(attr):
-                from ..indexer.condensation import basin_l3_label
-                texts = [self.graph.nodes[n].get("text", "") for n in valid_members[:8]]
-                basin.rho_tree.nodes[attr]["l3_label"] = basin_l3_label(
-                    texts, basin.source
-                )
-                if basin.rho_tree.nodes[attr].get("l3_source") != "llm":
-                    basin.rho_tree.nodes[attr]["l3_source"] = "extractive"
+                texts = [graph_nodes[n].get("text", "") for n in valid_members[:8]]
+                attr_node = basin.rho_tree.nodes[attr]
+                attr_node["l3_label"] = basin_l3_label(texts, basin.source)
+                if attr_node.get("l3_source") != "llm":
+                    attr_node["l3_source"] = "extractive"
                 saved = preserve_l3.get(attr) or {}
                 if saved.get("l3_source") == "llm":
-                    basin.rho_tree.nodes[attr]["l3_summary"] = saved.get("l3_summary", "")
-                    basin.rho_tree.nodes[attr]["l3_source"] = "llm"
+                    attr_node["l3_summary"] = saved.get("l3_summary", "")
+                    attr_node["l3_source"] = "llm"
             self.basins[attr] = basin
 
         # Virtual links are expensive and experimental; hybrid RRF does not need them.
         virtual_edges = [(u, v) for u, v, data in self.graph.edges(data=True) if data.get("type") == "virtual-edge"]
-        self.graph.remove_edges_from(virtual_edges)
+        if virtual_edges:
+            self.graph.remove_edges_from(virtual_edges)
         if experimental_topology:
             self._link_semantic_neighbors()
 
+        self.invalidate_caches()
+        n_nodes = self.graph.number_of_nodes()
+        self._flat_cache_key = self._flat_state_key()
+        self._flat_cache_value = (n_nodes == 0) or (
+            not has_nonzero_chunk and len(self.basins) >= max(1, int(0.9 * n_nodes))
+        )
         logger.info(f"  Atratores identificados: {len(self.basins)}")
 
     def _cohesion(self, members: List[str]) -> float:

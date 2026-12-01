@@ -263,91 +263,255 @@ def bm25_node_text(node_data: Mapping[str, Any]) -> str:
 class BM25Index:
     def __init__(self, *, stemming: bool = False) -> None:
         self.doc_ids: List[str] = []
-        self.doc_len: List[int] = []
         self.avgdl: float = 0.0
         self.n: int = 0
         self.df: Dict[str, int] = {}
-        self.postings: Dict[str, List[Tuple[int, int]]] = {}
         self.build_id: str = ""
         self.corpus_lang: str = "pt"
         self.stemming = bool(stemming)
         self.stemmer_version = current_stemmer_version(self.stemming)
+        self._terms: List[str] = []
         self._term_to_idx: Dict[str, int] = {}
         self._term_pointers: np.ndarray = np.zeros(1, dtype=np.uint32)
         self._postings_doc_ids: np.ndarray = np.empty(0, dtype=np.uint32)
         self._postings_tf: np.ndarray = np.empty(0, dtype=np.float32)
         self._doc_len_arr: np.ndarray = np.empty(0, dtype=np.float32)
+        self._doc_len_pending: List[int] = []
+        self._raw_postings: Optional[Dict[str, List[Tuple[int, int]]]] = None
+        self._delta_postings: Dict[str, List[Tuple[int, int]]] = {}
+        self._lang_counts: Dict[str, int] = {}
+        self._total_doc_len: int = 0
+        self._csr_dirty: bool = False
 
-    def _compile_csr(self) -> None:
-        """Compile postings into contiguous NumPy CSR arrays for fast scoring."""
-        if self.n == 0 or not self.postings:
+    @property
+    def doc_len(self) -> List[int]:
+        base = [int(v) for v in self._doc_len_arr.tolist()]
+        if self._doc_len_pending:
+            base.extend(self._doc_len_pending)
+        return base
+
+    @doc_len.setter
+    def doc_len(self, value: Sequence[int]) -> None:
+        vals = [int(v) for v in value]
+        self._doc_len_arr = np.asarray(vals, dtype=np.float32)
+        self._doc_len_pending = []
+        self._total_doc_len = sum(vals)
+
+    @property
+    def postings(self) -> Dict[str, List[Tuple[int, int]]]:
+        """Reconstruct Python postings dict on demand from CSR arrays (zero steady-state duplication)."""
+        if self._raw_postings is not None:
+            return self._raw_postings
+        if self._csr_dirty:
+            self._compile_csr()
+        out: Dict[str, List[Tuple[int, int]]] = {}
+        for tid, term in enumerate(self._terms):
+            start = int(self._term_pointers[tid])
+            end = int(self._term_pointers[tid + 1])
+            if end > start:
+                docs = self._postings_doc_ids[start:end].tolist()
+                tfs = self._postings_tf[start:end].tolist()
+                out[term] = [(int(d), int(tf)) for d, tf in zip(docs, tfs)]
+        return out
+
+    @postings.setter
+    def postings(self, value: Optional[Dict[str, List[Tuple[int, int]]]]) -> None:
+        if value is None:
+            self._raw_postings = None
+            return
+        self._raw_postings = value
+        self._delta_postings.clear()
+        self._csr_dirty = True
+
+    def _flush_doc_len_pending(self) -> None:
+        if not self._doc_len_pending:
+            return
+        pending = np.asarray(self._doc_len_pending, dtype=np.float32)
+        self._doc_len_arr = (
+            np.concatenate((self._doc_len_arr, pending))
+            if self._doc_len_arr.size
+            else pending
+        )
+        self._doc_len_pending.clear()
+
+    def _compile_csr_from_postings(
+        self, postings_map: Mapping[str, Sequence[Sequence[Any]]]
+    ) -> None:
+        """Compile a postings mapping directly into contiguous NumPy CSR arrays."""
+        self._flush_doc_len_pending()
+        if self.n == 0 or not postings_map:
+            self._terms = []
             self._term_to_idx = {}
             self._term_pointers = np.zeros(1, dtype=np.uint32)
             self._postings_doc_ids = np.empty(0, dtype=np.uint32)
             self._postings_tf = np.empty(0, dtype=np.float32)
-            self._doc_len_arr = np.asarray(self.doc_len, dtype=np.float32)
+            self._raw_postings = None
+            self._delta_postings.clear()
+            self._csr_dirty = False
             return
 
-        terms = list(self.postings.keys())
+        terms = [term for term, pairs in postings_map.items() if pairs]
+        self._terms = terms
         self._term_to_idx = {term: idx for idx, term in enumerate(terms)}
         pointers = np.zeros(len(terms) + 1, dtype=np.uint32)
         total = 0
         for idx, term in enumerate(terms):
             pointers[idx] = total
-            total += len(self.postings[term])
+            total += len(postings_map[term])
         pointers[len(terms)] = total
 
         doc_ids_arr = np.empty(total, dtype=np.uint32)
         tf_arr = np.empty(total, dtype=np.float32)
         offset = 0
         for term in terms:
-            pairs = self.postings[term]
+            pairs = postings_map[term]
             m = len(pairs)
             if m:
-                doc_ids_arr[offset : offset + m] = [int(i) for i, _ in pairs]
-                tf_arr[offset : offset + m] = [float(tf) for _, tf in pairs]
+                doc_ids_arr[offset : offset + m] = [int(pair[0]) for pair in pairs]
+                tf_arr[offset : offset + m] = [float(pair[1]) for pair in pairs]
                 offset += m
 
         self._term_pointers = pointers
         self._postings_doc_ids = doc_ids_arr
         self._postings_tf = tf_arr
-        self._doc_len_arr = np.asarray(self.doc_len, dtype=np.float32)
+        self._raw_postings = None
+        self._delta_postings.clear()
+        self._csr_dirty = False
+
+    def _compile_csr(self) -> None:
+        """Compile raw or incremental delta postings into contiguous NumPy CSR arrays."""
+        self._flush_doc_len_pending()
+        if self._raw_postings is not None:
+            self._compile_csr_from_postings(self._raw_postings)
+            return
+        if not self._delta_postings:
+            if self.n == 0:
+                self._terms = []
+                self._term_to_idx = {}
+                self._term_pointers = np.zeros(1, dtype=np.uint32)
+                self._postings_doc_ids = np.empty(0, dtype=np.uint32)
+                self._postings_tf = np.empty(0, dtype=np.float32)
+            self._csr_dirty = False
+            return
+
+        old_terms = self._terms
+        old_term_to_idx = self._term_to_idx
+        old_ptrs = self._term_pointers
+        old_docs = self._postings_doc_ids
+        old_tfs = self._postings_tf
+
+        new_terms = list(old_terms)
+        for term in self._delta_postings:
+            if term not in old_term_to_idx:
+                new_terms.append(term)
+
+        pointers = np.zeros(len(new_terms) + 1, dtype=np.uint32)
+        total = 0
+        for idx, term in enumerate(new_terms):
+            pointers[idx] = total
+            old_idx = old_term_to_idx.get(term)
+            if old_idx is not None:
+                total += int(old_ptrs[old_idx + 1] - old_ptrs[old_idx])
+            delta_pairs = self._delta_postings.get(term)
+            if delta_pairs:
+                total += len(delta_pairs)
+        pointers[len(new_terms)] = total
+
+        doc_ids_arr = np.empty(total, dtype=np.uint32)
+        tf_arr = np.empty(total, dtype=np.float32)
+        offset = 0
+        for term in new_terms:
+            old_idx = old_term_to_idx.get(term)
+            if old_idx is not None:
+                s = int(old_ptrs[old_idx])
+                e = int(old_ptrs[old_idx + 1])
+                span = e - s
+                if span:
+                    doc_ids_arr[offset : offset + span] = old_docs[s:e]
+                    tf_arr[offset : offset + span] = old_tfs[s:e]
+                    offset += span
+            delta_pairs = self._delta_postings.get(term)
+            if delta_pairs:
+                m = len(delta_pairs)
+                doc_ids_arr[offset : offset + m] = [int(i) for i, _ in delta_pairs]
+                tf_arr[offset : offset + m] = [float(tf) for _, tf in delta_pairs]
+                offset += m
+
+        self._terms = new_terms
+        self._term_to_idx = {term: idx for idx, term in enumerate(new_terms)}
+        self._term_pointers = pointers
+        self._postings_doc_ids = doc_ids_arr
+        self._postings_tf = tf_arr
+        self._delta_postings.clear()
+        self._csr_dirty = False
+
+    def _tokenize_document(self, text: str) -> Tuple[Optional[str], Dict[str, int]]:
+        lang = detect_language(text)
+        stops = _STOP_BY_LANG.get(lang, set()) if lang is not None else set()
+        tf: Dict[str, int] = {}
+        for tok in tokenize(text):
+            if lang is not None and tok in stops:
+                continue
+            if self.stemming and lang is not None:
+                tok = stem_token(tok, lang=lang)
+            tf[tok] = tf.get(tok, 0) + 1
+        return lang, tf
+
+    def add_document(self, doc_id: str, text: str) -> None:
+        """Incrementally append one document without keeping a full Python postings copy."""
+        if self._raw_postings is not None:
+            self._compile_csr()
+        doc_idx = self.n
+        self.doc_ids.append(str(doc_id))
+        self.n += 1
+        lang, tf = self._tokenize_document(text)
+        if lang is not None:
+            self._lang_counts[lang] = self._lang_counts.get(lang, 0) + 1
+            self.corpus_lang = max(self._lang_counts.items(), key=lambda x: x[1])[0]
+        length = sum(tf.values()) or 1
+        self._doc_len_pending.append(length)
+        self._total_doc_len += length
+        self.avgdl = self._total_doc_len / self.n
+        for term, count in tf.items():
+            self.df[term] = self.df.get(term, 0) + 1
+            self._delta_postings.setdefault(term, []).append((doc_idx, count))
+        self._csr_dirty = True
 
     def build(self, doc_ids: Sequence[str], texts: Sequence[str]) -> None:
         self.doc_ids = list(doc_ids)
-        self.doc_len = []
         self.df = {}
-        self.postings = {}
         self.n = len(self.doc_ids)
+        self._lang_counts = {}
+        self._doc_len_pending = []
+        self._raw_postings = None
+        self._delta_postings.clear()
+        self._total_doc_len = 0
         if self.n == 0:
             self.avgdl = 0.0
-            self._compile_csr()
+            self._doc_len_arr = np.empty(0, dtype=np.float32)
+            self._compile_csr_from_postings({})
             return
 
-        lang_counts: Dict[str, int] = {}
+        doc_lens: List[int] = []
+        postings: Dict[str, List[Tuple[int, int]]] = {}
         for i, text in enumerate(texts):
-            lang = detect_language(text)
+            lang, tf = self._tokenize_document(text)
             if lang is not None:
-                lang_counts[lang] = lang_counts.get(lang, 0) + 1
-            tf: Dict[str, int] = {}
-            for tok in tokenize(text):
-                if lang is not None and tok in _STOP_BY_LANG.get(lang, set()):
-                    continue
-                if self.stemming and lang is not None:
-                    tok = stem_token(tok, lang=lang)
-                tf[tok] = tf.get(tok, 0) + 1
+                self._lang_counts[lang] = self._lang_counts.get(lang, 0) + 1
             length = sum(tf.values()) or 1
-            self.doc_len.append(length)
+            doc_lens.append(length)
             for term, count in tf.items():
                 self.df[term] = self.df.get(term, 0) + 1
-                self.postings.setdefault(term, []).append((i, count))
+                postings.setdefault(term, []).append((i, count))
 
-        if lang_counts:
-            self.corpus_lang = max(lang_counts.items(), key=lambda x: x[1])[0]
+        if self._lang_counts:
+            self.corpus_lang = max(self._lang_counts.items(), key=lambda x: x[1])[0]
         else:
             self.corpus_lang = "pt"
-        self.avgdl = sum(self.doc_len) / self.n
-        self._compile_csr()
+        self._total_doc_len = sum(doc_lens)
+        self.avgdl = self._total_doc_len / self.n
+        self._doc_len_arr = np.asarray(doc_lens, dtype=np.float32)
+        self._compile_csr_from_postings(postings)
 
     def _idf(self, term: str) -> float:
         df = self.df.get(term, 0)
@@ -365,7 +529,7 @@ class BM25Index:
             return []
         if allowed_doc_ids is not None and not allowed_doc_ids:
             return []
-        if self.postings and len(self._term_to_idx) != len(self.postings):
+        if self._csr_dirty or self._raw_postings is not None:
             self._compile_csr()
 
         detected_lang = detect_language(query)
@@ -401,23 +565,40 @@ class BM25Index:
             dls = self._doc_len_arr[doc_indices]
             denom = tfs + K1 * (1.0 - B + B * dls / avgdl)
             contrib = (idf * w) * (tfs * (K1 + 1.0) / denom)
-            np.add.at(scores, doc_indices, contrib)
+            scores[doc_indices] += contrib
 
         if not has_hit:
             return []
         nonzero = np.flatnonzero(scores > 0.0)
-        if len(nonzero) == 0:
+        if nonzero.size == 0:
             return []
         if allowed_doc_ids is not None:
-            nonzero_list = [int(i) for i in nonzero if self.doc_ids[int(i)] in allowed_doc_ids]
-            if not nonzero_list:
+            filtered = [int(i) for i in nonzero if self.doc_ids[int(i)] in allowed_doc_ids]
+            if not filtered:
                 return []
+            cand_idx = np.asarray(filtered, dtype=np.intp)
         else:
-            nonzero_list = [int(i) for i in nonzero]
+            cand_idx = nonzero
+
+        k = int(top_k)
+        if k < cand_idx.size:
+            cand_scores = scores[cand_idx]
+            part = np.argpartition(-cand_scores, k - 1)
+            kth_score = float(cand_scores[part[k - 1]])
+            head = part[:k]
+            tail = part[k:]
+            tail_ties = tail[cand_scores[tail] >= kth_score]
+            if tail_ties.size:
+                shortlist = cand_idx[np.concatenate((head, tail_ties))]
+            else:
+                shortlist = cand_idx[head]
+        else:
+            shortlist = cand_idx
+
         ranked = sorted(
-            ((i, float(scores[i])) for i in nonzero_list),
+            ((int(i), float(scores[int(i)])) for i in shortlist),
             key=lambda x: (-x[1], self.doc_ids[x[0]]),
-        )[:top_k]
+        )[:k]
         return [(self.doc_ids[i], s) for i, s in ranked]
 
     def expansion_terms(
@@ -426,7 +607,12 @@ class BM25Index:
         feedback_texts: Sequence[str],
         n_terms: int = 8,
     ) -> List[str]:
-        """IDF-weighted terms from top BM25 hits, excluding the query (no LLM)."""
+        """TF*IDF pseudo-relevance query expansion from top feedback hits (no LLM).
+
+        Ranks non-query feedback terms by ``tf * idf``. This is a lightweight
+        TF*IDF pseudo-relevance heuristic, not probabilistic Lavrenko-Croft RM3
+        query-likelihood interpolation.
+        """
         if self.n == 0 or not feedback_texts or n_terms <= 0:
             return []
         lang = detect_language(query) or getattr(self, "corpus_lang", None)
@@ -455,20 +641,59 @@ class BM25Index:
         )
         return [term for term, _ in ranked[: int(n_terms)]]
 
-    def save(self, path: str, build_id: str = "") -> None:
-        payload = {
-            "doc_ids": self.doc_ids,
+    def to_dict(self, build_id: str = "") -> Dict[str, Any]:
+        """Serialize the BM25 index to a JSON-compatible dictionary."""
+        if self._csr_dirty or self._raw_postings is not None:
+            self._compile_csr()
+        resolved_build_id = str(build_id or self.build_id)
+        self.build_id = resolved_build_id
+        postings_payload: Dict[str, List[List[int]]] = {}
+        for tid, term in enumerate(self._terms):
+            start = int(self._term_pointers[tid])
+            end = int(self._term_pointers[tid + 1])
+            if end > start:
+                docs = self._postings_doc_ids[start:end].tolist()
+                tfs = self._postings_tf[start:end].tolist()
+                postings_payload[term] = [[int(d), int(tf)] for d, tf in zip(docs, tfs)]
+        return {
+            "doc_ids": list(self.doc_ids),
             "doc_len": self.doc_len,
             "avgdl": self.avgdl,
             "n": self.n,
-            "df": self.df,
-            "postings": {t: pairs for t, pairs in self.postings.items()},
-            "buildId": build_id or self.build_id,
+            "df": dict(self.df),
+            "postings": postings_payload,
+            "buildId": resolved_build_id,
             "corpus_lang": getattr(self, "corpus_lang", "pt"),
             "stemming": self.stemming,
             "stemmer_version": self.stemmer_version,
         }
-        self.build_id = str(payload["buildId"])
+
+    def _load_payload(self, payload: Mapping[str, Any]) -> None:
+        self.doc_ids = list(payload["doc_ids"])
+        raw_doc_len = [int(v) for v in payload["doc_len"]]
+        self._doc_len_arr = np.asarray(raw_doc_len, dtype=np.float32)
+        self._doc_len_pending = []
+        self._total_doc_len = sum(raw_doc_len)
+        self.avgdl = float(payload["avgdl"])
+        self.n = int(payload["n"])
+        self.df = {k: int(v) for k, v in payload["df"].items()}
+        self.build_id = str(payload.get("buildId", "") or "")
+        self.corpus_lang = str(payload.get("corpus_lang", "pt"))
+        self.stemming = bool(payload.get("stemming", False))
+        self.stemmer_version = str(payload.get("stemmer_version", "disabled"))
+        self._lang_counts = {}
+        raw_postings = payload.get("postings") or {}
+        self._compile_csr_from_postings(raw_postings)
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "BM25Index":
+        """Reconstruct a CSR-backed BM25Index from a serialized dictionary."""
+        index = cls(stemming=False)
+        index._load_payload(payload)
+        return index
+
+    def save(self, path: str, build_id: str = "") -> None:
+        payload = self.to_dict(build_id=build_id)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -478,21 +703,5 @@ class BM25Index:
             return False
         with open(path, "r", encoding="utf-8") as f:
             payload = json.load(f)
-        self.doc_ids = payload.pop("doc_ids")
-        self.doc_len = payload.pop("doc_len")
-        self.avgdl = float(payload.pop("avgdl"))
-        self.n = int(payload.pop("n"))
-        self.df = {k: int(v) for k, v in payload.pop("df").items()}
-        raw_postings = payload.pop("postings")
-        self.postings = {
-            t: [(int(i), int(tf)) for i, tf in pairs]
-            for t, pairs in raw_postings.items()
-        }
-        del raw_postings
-        self.build_id = payload.get("buildId", "") or ""
-        self.corpus_lang = payload.get("corpus_lang", "pt")
-        self.stemming = bool(payload.get("stemming", False))
-        self.stemmer_version = payload.get("stemmer_version", "disabled")
-        del payload
-        self._compile_csr()
+        self._load_payload(payload)
         return True

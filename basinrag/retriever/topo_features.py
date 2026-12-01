@@ -5,6 +5,8 @@ import math
 from collections import deque
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+import numpy as np
+
 from .fusion import HOP_LAMBDA
 from .local_search import compute_hub_penalized_flux, compute_local_ppr
 
@@ -17,7 +19,7 @@ def rank_topo_ids(scores: Mapping[str, float]) -> List[str]:
 
 
 class TopoFeatureEncoder:
-    """Score candidates from ρ-hops, geodesic hops, cohesion, flux/PPR, optional L3."""
+    """Score candidates from ρ-hops, geodesic hops, cohesion, flux/PPR, and L3/attractor similarity."""
 
     def encode(
         self,
@@ -27,6 +29,7 @@ class TopoFeatureEncoder:
         dense_map: Optional[Mapping[str, float]] = None,
         *,
         query_embedding: Any = None,
+        l3_embeddings: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, float]:
         candidates = [nid for nid in candidate_ids if nid in getattr(engine, "graph", {})]
         if not candidates:
@@ -47,11 +50,28 @@ class TopoFeatureEncoder:
         except Exception:
             flux = {}
 
+        hops_of = getattr(engine, "hops_of", None)
+        basin_id_of = getattr(engine, "basin_id_of", None)
+        basins = getattr(engine, "basins", None) or {}
+
+        candidate_basins: Dict[str, str] = {}
+        for nid in candidates:
+            if callable(basin_id_of):
+                bid = basin_id_of(nid) or ""
+            else:
+                bid = str(engine.graph.nodes[nid].get("basin_id") or "")
+            candidate_basins[nid] = str(bid)
+
+        l3_sim_by_basin = self._batch_l3_similarities(
+            engine,
+            list(candidate_basins.values()),
+            query_embedding,
+            l3_embeddings=l3_embeddings,
+        )
+
         scores: Dict[str, float] = {}
         for nid in candidates:
             signals: List[tuple[float, float]] = []
-            rho_h = 0
-            hops_of = getattr(engine, "hops_of", None)
             if callable(hops_of):
                 rho_h = int(hops_of(nid) or 0)
             else:
@@ -62,13 +82,8 @@ class TopoFeatureEncoder:
             if geo is not None:
                 signals.append((0.20, math.exp(-HOP_LAMBDA * max(0, geo))))
 
-            bid = ""
-            basin_id_of = getattr(engine, "basin_id_of", None)
-            if callable(basin_id_of):
-                bid = basin_id_of(nid) or ""
-            else:
-                bid = str(engine.graph.nodes[nid].get("basin_id") or "")
-            basin = (getattr(engine, "basins", None) or {}).get(bid)
+            bid = candidate_basins[nid]
+            basin = basins.get(bid)
             if basin is not None:
                 cohesion = float(getattr(basin, "cohesion", 1.0) or 1.0)
                 signals.append((0.20, max(0.0, min(1.0, cohesion))))
@@ -79,7 +94,7 @@ class TopoFeatureEncoder:
             if nid in flux:
                 signals.append((0.10, float(flux[nid])))
 
-            l3_score = self._l3_similarity(engine, bid, query_embedding)
+            l3_score = l3_sim_by_basin.get(bid)
             if l3_score is not None:
                 signals.append((0.10, l3_score))
 
@@ -103,29 +118,108 @@ class TopoFeatureEncoder:
         return hops
 
     @staticmethod
-    def _l3_similarity(engine: Any, basin_id: str, query_embedding: Any) -> Optional[float]:
-        if query_embedding is None or not basin_id:
+    def _resolve_basin_vector(
+        engine: Any,
+        basin_id: str,
+        l3_embeddings: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[np.ndarray]:
+        """Resolve a basin's L3 summary embedding, falling back to its L0 attractor vector.
+
+        Priority:
+        1. Explicit ``l3_embeddings`` entry keyed by ``basin_id`` or its ``l3_summary`` text.
+        2. Stored ``l3_embedding`` on the basin attractor node or ``TopologicalBasin`` instance.
+        3. L0 fallback: the attractor chunk's own dense embedding (when no L3 vector exists).
+        """
+        if not basin_id:
             return None
         basins = getattr(engine, "basins", None) or {}
         basin = basins.get(basin_id)
         if basin is None:
             return None
         tree = getattr(basin, "rho_tree", None)
-        if tree is None or not tree.has_node(basin_id):
-            return None
-        emb = tree.nodes[basin_id].get("embedding")
-        if emb is None and basin_id in engine.graph:
-            emb = engine.graph.nodes[basin_id].get("embedding")
-        if emb is None:
-            return None
-        import numpy as np
+        has_attr = tree is not None and tree.has_node(basin_id)
+        attr_data = tree.nodes[basin_id] if (tree is not None and tree.has_node(basin_id)) else {}
 
+        candidate: Any = None
+        if l3_embeddings:
+            candidate = l3_embeddings.get(basin_id)
+            if candidate is None and attr_data:
+                summary_text = attr_data.get("l3_summary")
+                if summary_text:
+                    candidate = l3_embeddings.get(str(summary_text))
+        if candidate is None and attr_data:
+            candidate = attr_data.get("l3_embedding")
+        if candidate is None:
+            candidate = getattr(basin, "l3_embedding", None)
+
+        # Fallback to L0 attractor chunk embedding when no L3 summary vector is available.
+        if candidate is None and has_attr:
+            candidate = attr_data.get("embedding")
+        if candidate is None and basin_id in getattr(engine, "graph", {}):
+            candidate = engine.graph.nodes[basin_id].get("embedding")
+        if candidate is None:
+            return None
+        return np.asarray(candidate, dtype=np.float32).reshape(-1)
+
+    @classmethod
+    def _batch_l3_similarities(
+        cls,
+        engine: Any,
+        basin_ids: Sequence[str],
+        query_embedding: Any,
+        *,
+        l3_embeddings: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, float]:
+        """Vectorized cosine similarity over unique basin L3 (or L0 attractor fallback) vectors."""
+        if query_embedding is None:
+            return {}
         q = np.asarray(query_embedding, dtype=np.float32).reshape(-1)
-        v = np.asarray(emb, dtype=np.float32).reshape(-1)
-        if q.shape != v.shape:
-            return None
+        if q.size == 0:
+            return {}
         qn = float(np.linalg.norm(q))
-        vn = float(np.linalg.norm(v))
-        if qn <= 0 or vn <= 0:
+        if qn <= 0.0:
+            return {}
+        q_unit = q / qn
+
+        unique_bids = list(dict.fromkeys(bid for bid in basin_ids if bid))
+        if not unique_bids:
+            return {}
+
+        valid_bids: List[str] = []
+        valid_vecs: List[np.ndarray] = []
+        for bid in unique_bids:
+            vec = cls._resolve_basin_vector(engine, bid, l3_embeddings=l3_embeddings)
+            if vec is not None and vec.shape == q_unit.shape:
+                valid_bids.append(bid)
+                valid_vecs.append(vec)
+        if not valid_vecs:
+            return {}
+
+        mat = np.stack(valid_vecs, axis=0)
+        norms = np.linalg.norm(mat, axis=1)
+        nz = norms > 0.0
+        if not np.any(nz):
+            return {}
+        dots = np.clip((mat[nz] / norms[nz, None]) @ q_unit, 0.0, None)
+        nz_indices = np.flatnonzero(nz)
+        return {valid_bids[int(idx)]: float(val) for idx, val in zip(nz_indices, dots.tolist())}
+
+    @classmethod
+    def _l3_similarity(
+        cls,
+        engine: Any,
+        basin_id: str,
+        query_embedding: Any,
+        *,
+        l3_embeddings: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[float]:
+        """Cosine similarity to basin L3 summary embedding (fallback: L0 attractor embedding)."""
+        if query_embedding is None or not basin_id:
             return None
-        return max(0.0, float(np.dot(q / qn, v / vn)))
+        scores = cls._batch_l3_similarities(
+            engine,
+            [basin_id],
+            query_embedding,
+            l3_embeddings=l3_embeddings,
+        )
+        return scores.get(basin_id)

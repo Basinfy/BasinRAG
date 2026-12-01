@@ -42,7 +42,11 @@ W_MEMORY = 0.10
 
 
 def tanh_soft_brake(x: float) -> float:
-    """Bound a fusion score with a smooth tanh curve."""
+    """Bounded strictly-monotone tanh normalizer mapping real scores into (0, 1).
+
+    Because tanh is strictly increasing, applying this transform compresses
+    scores into (0, 1) without altering relative rank order.
+    """
     return 0.5 + 0.5 * math.tanh(x - 0.5)
 
 
@@ -84,24 +88,26 @@ def weighted_rrf(
 def index_is_flat(engine: Any) -> bool:
     """True when each document is a single node (SciFact / MTEB control).
 
-    Same geometry as the MTEB wrapper: every ``chunk_index`` is 0 and basins
-    are ~1:1 with nodes. Chunked long-doc indexes are not flat.
+    Uses the O(1) cached ``engine.is_flat()`` lookup on ``BasinTopologyEngine``
+    when available, falling back to direct graph inspection for duck-typed
+    engines. Every ``chunk_index`` must be 0 and basins ~1:1 with nodes.
     """
+    cached_fn = getattr(engine, "is_flat", None)
+    if callable(cached_fn):
+        return bool(cached_fn())
     graph = getattr(engine, "graph", None)
     if graph is None:
         return True
     n = graph.number_of_nodes()
     if n == 0:
         return True
-    chunk_indexes = set()
-    for _, data in graph.nodes(data=True):
-        chunk_indexes.add(int(data.get("chunk_index", 0) or 0))
-        if len(chunk_indexes) > 1:
-            return False
-    if chunk_indexes != {0}:
-        return False
     n_basins = len(getattr(engine, "basins", None) or {})
-    return n_basins >= max(1, int(0.9 * n))
+    if n_basins < max(1, int(0.9 * n)):
+        return False
+    for _, data in graph.nodes(data=True):
+        if int(data.get("chunk_index", 0) or 0) != 0:
+            return False
+    return True
 
 
 def resolve_hybrid_alpha(engine: Any, alpha: Optional[float] = None) -> float:
@@ -145,11 +151,13 @@ def multi_signal_drf(
     memory: Optional[Dict[str, float]] = None,
     enabled: bool = False,
 ) -> Dict[str, float]:
-    """Multi-Signal Deterministic Rank Fusion with Bakhshali Brake.
+    """Multi-Signal Deterministic Rank Fusion with bounded monotone tanh normalizer.
 
-    Experimental aggregation of RRF and available topology signals.
-    Unavailable signals are omitted and the remaining weights are normalized.
-    This score is not calibrated as a probability and is disabled by default.
+    Experimental weighted combination of normalized RRF and available topology
+    signals, passed through ``tanh_soft_brake`` (a strictly monotone tanh
+    compression into (0, 1) that preserves rank order). Unavailable signals are
+    omitted and the remaining weights are renormalized. Not calibrated as a
+    probability and disabled by default.
     """
     if not enabled:
         return dict(rrf_scores)

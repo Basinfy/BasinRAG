@@ -14,6 +14,8 @@ from .condensation import node_layers
 
 _TEXT_EXTS = {".txt", ".md", ".markdown"}
 _PDF_EXTS = {".pdf"}
+_CODE_EXTS = {".py"}
+_SUPPORTED_EXTS = _TEXT_EXTS | _PDF_EXTS | _CODE_EXTS
 _SKIP_DIRS = {".git", ".basinrag", "__pycache__", "node_modules", ".venv", "venv"}
 # LlamaIndex sentence-window: retrieve 1–2 sentences, hydrate ±3 at brief time.
 SENTENCE_WINDOW_RADIUS = 3
@@ -22,6 +24,39 @@ LONGDOC_LEAF_SIZE = 256
 LONGDOC_LEAF_OVERLAP = 32
 CHUNK_POLICY_VERSION = 2
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n{2,}")
+
+
+def _normalize_whitespace(text: str) -> str:
+    """Collapse arbitrary whitespace runs into single spaces for offset matching."""
+    return " ".join((text or "").split())
+
+
+def _locate_chunk_offset(norm_combined: str, norm_chunk: str, search_pos: int) -> int:
+    """Find ``norm_chunk`` inside ``norm_combined`` near ``search_pos``."""
+    if not norm_chunk:
+        return search_pos
+    pos = norm_combined.find(norm_chunk, search_pos)
+    if pos != -1:
+        return pos
+    backtrack = max(0, search_pos - len(norm_chunk))
+    if backtrack < search_pos:
+        pos = norm_combined.find(norm_chunk, backtrack)
+        if pos != -1:
+            return pos
+    for anchor in (norm_chunk[:48], norm_chunk[-48:]):
+        anchor = anchor.strip()
+        if len(anchor) >= 8:
+            pos = norm_combined.find(anchor, backtrack)
+            if pos != -1:
+                return pos
+    words = norm_chunk.split()
+    for n_words in (5, 3):
+        if len(words) >= n_words:
+            phrase = " ".join(words[:n_words])
+            pos = norm_combined.find(phrase, backtrack)
+            if pos != -1:
+                return pos
+    return search_pos
 
 
 def split_sentence_leaves(
@@ -375,7 +410,7 @@ def _patch_torch_dtensor():
 
 
 class BasinIngestor:
-    """Load TXT/MD/PDF, chunk, embed. IDs are content-addressed (source+index+text)."""
+    """Load TXT/MD/PDF/PY, chunk (including Python AST symbols), embed. IDs are content-addressed."""
 
     def __init__(
         self,
@@ -492,7 +527,7 @@ class BasinIngestor:
 
     def ingest(self, filepath: str) -> List[Dict[str, Any]]:
         ext = os.path.splitext(filepath)[1].lower()
-        if ext not in _TEXT_EXTS | _PDF_EXTS:
+        if ext not in _SUPPORTED_EXTS:
             logger.warning(f"Extensão não suportada. Ignorando arquivo: {filepath}")
             return []
 
@@ -508,6 +543,90 @@ class BasinIngestor:
             self.last_ingest_status[source_key] = "error"
             logger.exception(f"Erro ao processar {filepath}")
             return []
+
+    def _load_python_chunks(self, filepath: str, text: str) -> tuple[List[str], List[Dict[str, Any]]]:
+        """Parse Python source into AST symbol chunks; gracefully fall back to text splitting."""
+        import ast
+        from .code_ast import collect_import_targets, extract_python_symbols
+
+        norm_path = os.path.abspath(filepath).replace("\\", "/")
+        if not (text or "").strip():
+            return [], []
+
+        parse_ok = True
+        try:
+            ast.parse(text)
+        except SyntaxError:
+            parse_ok = False
+            logger.warning(
+                "Erro de sintaxe Python em %s; aplicando fallback de chunking textual.",
+                filepath,
+            )
+
+        units: List[Dict[str, Any]] = extract_python_symbols(norm_path, text) if parse_ok else []
+        has_symbols = any(u.get("kind") in ("class", "function") for u in units)
+        if not parse_ok or not has_symbols:
+            chunks, policy = split_document_chunks(text, splitter=self.splitter)
+            fallback_metas: List[Dict[str, Any]] = []
+            for _chunk in chunks:
+                meta: Dict[str, Any] = {"file_path": norm_path, "kind": "module"}
+                if policy != "legacy_char":
+                    meta["leaf_policy"] = policy
+                fallback_metas.append(meta)
+            return chunks, fallback_metas
+
+        imports = collect_import_targets(text, rel_path=norm_path)
+        max_content_tokens = (
+            getattr(self.splitter, "max_content_tokens", None)
+            if self.splitter is not None
+            else None
+        )
+        can_cap_tokens = (
+            max_content_tokens is not None
+            and hasattr(self.splitter, "token_count")
+            and hasattr(self.splitter, "_split_by_tokens")
+        )
+
+        texts: List[str] = []
+        metas: List[Dict[str, Any]] = []
+        for unit in units:
+            unit_text = str(unit.get("text") or "").strip()
+            if not unit_text:
+                continue
+            unit_meta: Dict[str, Any] = {
+                "file_path": norm_path,
+                "symbol": str(unit.get("symbol") or ""),
+                "kind": str(unit.get("kind") or "module"),
+                "parent_symbol": str(unit.get("parent_symbol") or ""),
+                "start_line": unit.get("start_line"),
+                "end_line": unit.get("end_line"),
+                "calls": list(unit.get("calls") or []),
+                "imports": imports if unit.get("kind") == "module" else [],
+                "leaf_policy": "python_ast",
+            }
+            if (
+                can_cap_tokens
+                and self.splitter is not None
+                and max_content_tokens is not None
+                and self.splitter.token_count(unit_text) > max_content_tokens
+            ):
+                sub_chunks = [
+                    sub
+                    for sub in self.splitter._split_by_tokens(unit_text, max_content_tokens, 0)
+                    if sub.strip()
+                ]
+                for sub_idx, sub in enumerate(sub_chunks):
+                    sub_meta = dict(unit_meta)
+                    if sub_idx > 0 and sub_meta["symbol"]:
+                        sub_meta["symbol"] = f"{sub_meta['symbol']}#tok{sub_idx}"
+                        sub_meta["parent_symbol"] = unit_meta["symbol"]
+                        sub_meta["calls"] = []
+                    texts.append(sub)
+                    metas.append(sub_meta)
+            else:
+                texts.append(unit_text)
+                metas.append(unit_meta)
+        return texts, metas
 
     def _load_chunks(self, filepath: str) -> tuple:
         ext = os.path.splitext(filepath)[1].lower()
@@ -545,37 +664,54 @@ class BasinIngestor:
                         float(getattr(match, "percent_coherence", 0.0)),
                     )
                     text = str(match)
+            if ext in _CODE_EXTS:
+                return self._load_python_chunks(filepath, text)
             docs.append((text, {}))
 
         texts = []
         metadata_list = []
         if ext in _PDF_EXTS:
             parts: List[str] = []
-            page_spans: List[tuple[int, int, Dict[str, Any]]] = []
-            cursor = 0
-            for idx, (raw_text, doc_meta) in enumerate(docs):
-                if idx > 0:
-                    cursor += 2
-                end = cursor + len(raw_text)
+            norm_parts: List[str] = []
+            norm_page_spans: List[tuple[int, int, Dict[str, Any]]] = []
+            norm_cursor = 0
+            for raw_text, doc_meta in docs:
                 parts.append(raw_text)
-                page_spans.append((cursor, end, dict(doc_meta)))
-                cursor = end
+                norm_page = _normalize_whitespace(raw_text)
+                if not norm_page:
+                    continue
+                if norm_parts:
+                    norm_cursor += 1
+                norm_end = norm_cursor + len(norm_page)
+                norm_parts.append(norm_page)
+                norm_page_spans.append((norm_cursor, norm_end, dict(doc_meta)))
+                norm_cursor = norm_end
             combined = "\n\n".join(parts)
+            norm_combined = " ".join(norm_parts)
             if len(combined) > ADAPTIVE_THRESHOLD_CHARS:
                 chunks, policy = split_document_chunks(combined, splitter=self.splitter)
                 search_pos = 0
                 for chunk in chunks:
-                    pos = combined.find(chunk, search_pos)
-                    if pos == -1:
-                        pos = search_pos
-                    else:
-                        search_pos = pos + 1
+                    norm_chunk = _normalize_whitespace(chunk)
+                    pos = _locate_chunk_offset(norm_combined, norm_chunk, search_pos)
+                    search_pos = max(search_pos, pos + 1)
                     chunk_meta: Dict[str, Any] = {"leaf_policy": policy}
-                    for span_start, span_end, span_meta in page_spans:
-                        if span_start <= pos < span_end or (pos < span_end and pos + len(chunk) > span_start):
+                    norm_len = max(1, len(norm_chunk))
+                    matched_page = False
+                    for span_start, span_end, span_meta in norm_page_spans:
+                        if span_start <= pos < span_end or (
+                            pos < span_end and pos + norm_len > span_start
+                        ):
                             if "page" in span_meta:
                                 chunk_meta["page"] = span_meta["page"]
+                            matched_page = True
                             break
+                    if (
+                        not matched_page
+                        and norm_page_spans
+                        and "page" in norm_page_spans[-1][2]
+                    ):
+                        chunk_meta["page"] = norm_page_spans[-1][2]["page"]
                     texts.append(chunk)
                     metadata_list.append(chunk_meta)
                 return texts, metadata_list
@@ -657,7 +793,7 @@ class BasinIngestor:
                 for filename in files:
                     filepath = os.path.join(root, filename)
                     ext = os.path.splitext(filename)[1].lower()
-                    if ext in _TEXT_EXTS | _PDF_EXTS:
+                    if ext in _SUPPORTED_EXTS:
                         logger.info(f"Ingerindo arquivo: {filepath}...")
                         yield filepath
 

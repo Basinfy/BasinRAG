@@ -379,8 +379,14 @@ class BriefingPacket:
         """Raw passages only — never mix L3 headers into the cross-encoder."""
         return list(self.hubs) + list(self.neighbors)
 
-    def as_context(self, max_tokens: int = 2000, token_counter=None) -> str:
-        """Two-pass measured allocation: reserve seed hubs first, then deepen & expand."""
+    def as_context(
+        self,
+        max_tokens: int = 2000,
+        token_counter=None,
+        *,
+        use_submodular: bool = True,
+    ) -> str:
+        """Two-pass measured allocation: reserve seed hubs, then pack neighbors & satellites."""
         if max_tokens <= 0:
             return ""
         count = token_counter or estimate_tokens
@@ -424,29 +430,90 @@ class BriefingPacket:
         neighbor_indices = prune_redundant_texts(
             self.neighbors, baseline_texts=sections["Hubs"]
         )
-        pruned_neighbors = [self.neighbors[i] for i in neighbor_indices]
+        pruned_neighbors = [
+            (orig_idx, str(self.neighbors[orig_idx] or "").strip())
+            for orig_idx in neighbor_indices
+            if str(self.neighbors[orig_idx] or "").strip()
+        ]
 
-        for label, raw_items in (
-            ("Neighbors", pruned_neighbors),
-            ("Satellites", [cap_satellite(s) for s in self.satellites[:MAX_SATELLITES]]),
-        ):
-            for raw in raw_items:
-                item = str(raw or "").strip()
-                if not item:
-                    continue
-                sections[label].append(item)
+        if pruned_neighbors and use_submodular:
+            base_rendered = _render()
+            base_tokens = count(base_rendered) if base_rendered else 0
+            header_probe = (
+                f"{base_rendered}\n\n[Neighbors]\n" if base_rendered else "[Neighbors]\n"
+            )
+            header_overhead = max(1, count(header_probe) - base_tokens)
+            effective_budget = max(0, max_tokens - base_tokens - header_overhead)
+            if effective_budget > 0:
+                hub_terms = {
+                    t for h in sections["Hubs"] for t in tokenize(h) if len(t) > 2
+                }
+                cand_texts: Dict[str, str] = {}
+                candidates: List[SubmodularCandidate] = []
+                for rank, (orig_idx, item) in enumerate(pruned_neighbors):
+                    chosen_text = item
+                    chosen_cost = max(1, count(chosen_text))
+                    if chosen_cost > effective_budget:
+                        sig = compact_code_signature(item)
+                        if sig:
+                            sig_cost = max(1, count(sig))
+                            if sig_cost <= effective_budget:
+                                chosen_text = sig
+                                chosen_cost = sig_cost
+                    item_id = f"nbr:{orig_idx}"
+                    cand_texts[item_id] = chosen_text
+                    novel_terms = tuple(
+                        dict.fromkeys(
+                            t
+                            for t in tokenize(chosen_text)
+                            if len(t) > 2 and t not in hub_terms
+                        )
+                    )
+                    node_idx = len(self.hubs) + orig_idx
+                    group_id = (
+                        str(self.node_ids[node_idx])
+                        if node_idx < len(self.node_ids) and self.node_ids[node_idx]
+                        else item_id
+                    )
+                    candidates.append(
+                        SubmodularCandidate(
+                            item_id=item_id,
+                            cost_tokens=chosen_cost,
+                            relevance=1.0 / (1.0 + 0.15 * rank),
+                            group_id=group_id,
+                            terms=novel_terms,
+                        )
+                    )
+                packed = SubmodularBudgetPacker.pack(candidates, budget=effective_budget)
+                for sel in packed.selected:
+                    text_val = cand_texts[sel.item_id]
+                    sections["Neighbors"].append(text_val)
+                    if count(_render()) > max_tokens:
+                        sections["Neighbors"].pop()
+        elif pruned_neighbors:
+            for _orig_idx, item in pruned_neighbors:
+                sections["Neighbors"].append(item)
                 if count(_render()) <= max_tokens:
                     continue
-                sections[label].pop()
-                if label == "Neighbors":
-                    sig = compact_code_signature(item)
-                    if sig:
-                        sections[label].append(sig)
-                        if count(_render()) <= max_tokens:
-                            continue
-                        sections[label].pop()
+                sections["Neighbors"].pop()
+                sig = compact_code_signature(item)
+                if sig:
+                    sections["Neighbors"].append(sig)
+                    if count(_render()) <= max_tokens:
+                        continue
+                    sections["Neighbors"].pop()
                 if max_tokens - count(_render()) < 12:
                     break
+
+        for raw in (cap_satellite(s) for s in self.satellites[:MAX_SATELLITES]):
+            item = str(raw or "").strip()
+            if not item:
                 continue
+            sections["Satellites"].append(item)
+            if count(_render()) <= max_tokens:
+                continue
+            sections["Satellites"].pop()
+            if max_tokens - count(_render()) < 12:
+                break
 
         return _render()

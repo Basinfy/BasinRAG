@@ -448,11 +448,17 @@ async def websocket_chat(websocket: WebSocket):
             )
             live = _get_rag()
             budgeted_fn = getattr(live, "_budgeted_rag_prompts_with_refs", None)
+            precomputed_prompts: tuple[str, str] | None = None
+            prompt_error: ValueError | None = None
             included_refs: set[str] | None = None
             if callable(budgeted_fn):
                 try:
-                    _, _, included_refs = budgeted_fn(packet, request_data.query)
-                except ValueError:
+                    sys_prompt, user_prompt, included_refs = budgeted_fn(
+                        packet, request_data.query
+                    )
+                    precomputed_prompts = (sys_prompt, user_prompt)
+                except ValueError as exc:
+                    prompt_error = exc
                     included_refs = set()
             refs = []
             allowed_refs = set()
@@ -475,9 +481,46 @@ async def websocket_chat(websocket: WebSocket):
             await websocket.send_json({
                 "type": "references", "request_id": request_id, "references": refs
             })
-            answer = []
-            async for token in live.answer_stream(packet, request_data.query):
-                answer.append(token)
+            answer_stream_fn = getattr(live, "answer_stream", None)
+            class_answer_stream = getattr(type(live), "answer_stream", None)
+            is_default_answer_stream = answer_stream_fn is None or (
+                class_answer_stream is not None
+                and getattr(answer_stream_fn, "__func__", None) is class_answer_stream
+            )
+            ensure_llm_fn = getattr(live, "_ensure_llm", None)
+            answer: list[str] = []
+            if (
+                callable(budgeted_fn)
+                and is_default_answer_stream
+                and callable(ensure_llm_fn)
+            ):
+                if not packet.hubs and not packet.neighbors:
+                    answer.append(
+                        "Nenhum trecho recuperado. Confirme que o indice existe "
+                        "(basinrag ingest <pasta>) e tente outra pergunta."
+                    )
+                else:
+                    confidence = getattr(packet, "confidence", None)
+                    min_confidence = getattr(getattr(live, "config", None), "min_confidence", None)
+                    if (
+                        confidence is not None
+                        and min_confidence is not None
+                        and float(confidence) < float(min_confidence)
+                    ):
+                        answer.append(
+                            "Nenhum trecho suficientemente relevante para esta pergunta. "
+                            "Tente termos mais especificos ou outra formulacao."
+                        )
+                    elif prompt_error is not None:
+                        raise prompt_error
+                    elif precomputed_prompts is not None:
+                        async for token in ensure_llm_fn().chat_stream(
+                            precomputed_prompts[0], precomputed_prompts[1]
+                        ):
+                            answer.append(token)
+            else:
+                async for token in live.answer_stream(packet, request_data.query):
+                    answer.append(token)
             answer_text = "".join(answer)
             cited = set(re.findall(r"\[ref:([^\]]+)\]", answer_text))
             if cited - allowed_refs:

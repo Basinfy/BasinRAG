@@ -162,13 +162,24 @@ class BasinRAGRetriever(BaseRetriever):
             search_kwargs["use_diff_prf"] = True
         if float(self.doc_agg_alpha) != DOC_AGG_DEFAULT_ALPHA:
             search_kwargs["doc_agg_alpha"] = float(self.doc_agg_alpha)
-        if filters is not None:
+        if allowed_ids is not None:
             search_kwargs["filters"] = filters
-        nodes = self._hybrid.search_nodes(
-            query,
-            query_emb,
-            **search_kwargs,
-        )
+            search_kwargs["allowed_ids"] = allowed_ids
+        try:
+            nodes = self._hybrid.search_nodes(
+                query,
+                query_emb,
+                **search_kwargs,
+            )
+        except TypeError as exc:
+            if "allowed_ids" not in str(exc):
+                raise
+            search_kwargs.pop("allowed_ids", None)
+            nodes = self._hybrid.search_nodes(
+                query,
+                query_emb,
+                **search_kwargs,
+            )
         if not nodes:
             return packet
         self._fill_from_nodes(

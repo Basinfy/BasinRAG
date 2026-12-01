@@ -206,6 +206,7 @@ class HybridSearch:
         diff_k: int = DIFF_DEFAULT_K,
         doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA,
         filters: Optional[Mapping[str, Any]] = None,
+        allowed_ids: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Fuse BM25 + dense (+ optional topo) and rank nodes.
 
@@ -214,7 +215,8 @@ class HybridSearch:
         ``document_pool=True`` returns that unique-document pool without rescue
         (ceiling study); ``max_docs`` truncates it.
         """
-        allowed_ids = resolve_allowed_node_ids(self.engine, filters) if filters is not None else None
+        if allowed_ids is None and filters is not None:
+            allowed_ids = resolve_allowed_node_ids(self.engine, filters)
         if allowed_ids is not None and not allowed_ids:
             return []
 

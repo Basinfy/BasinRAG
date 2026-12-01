@@ -1,7 +1,20 @@
-import re
-from typing import Any, Dict, List, Set, Tuple
+"""Lightweight lexical entity co-occurrence baseline for offline ablation.
+
+NOTE: This module implements ``LexicalEntityGraphBaseline``, a simple heuristic
+baseline built on regex identifier splitting, spaCy ``en_core_web_sm`` NER/noun
+chunks (truncated to 1,500 chars), and IDF-weighted 2-hop co-occurrence
+spreading activation with **no** dense embeddings and **no** LLM extraction.
+
+It is **NOT** Microsoft GraphRAG, HippoRAG, or LightRAG and must never be
+reported as a competitive external graph-RAG system. ``GraphRAGBaseline`` is
+retained solely as a deprecated backward-compatible alias.
+"""
+from __future__ import annotations
+
 import math
+import re
 from collections import defaultdict
+from typing import Any, Dict, List, Set, Tuple
 
 spacy: Any
 try:
@@ -11,18 +24,23 @@ except ImportError:
     spacy = None
 
 
-class GraphRAGBaseline:
+class LexicalEntityGraphBaseline:
     """
-    Baseline que simula os fundamentos do GraphRAG / HippoRAG:
-    Extração de entidades de conhecimento e símbolos de código,
-    linking em um Knowledge Graph bipartido (Entidade <-> Documento),
-    e recuperação via Graph Walk com propagação de ativação (multi-hop).
+    Lightweight regex + spaCy lexical entity co-occurrence baseline.
+
+    Extracts lexical tokens/identifiers and spaCy NER/noun-chunk lemmas into a
+    bipartite entity <-> document graph and scores queries via IDF activation
+    plus 2-hop co-occurrence decay. Uses zero dense embeddings and zero LLM
+    calls; NOT Microsoft GraphRAG, HippoRAG, or LightRAG.
     """
+
+    BASELINE_LABEL = "LexicalEntityGraphBaseline (regex+spaCy IDF; not Microsoft GraphRAG)"
+
     def __init__(self):
         if spacy is None:
             raise ImportError(
                 "spacy não está instalado. Instale spaCy e o modelo `en_core_web_sm` "
-                "para usar GraphRAGBaseline."
+                "para usar LexicalEntityGraphBaseline."
             )
         try:
             self.nlp = spacy.load("en_core_web_sm")
@@ -77,7 +95,7 @@ class GraphRAGBaseline:
         return list(entities)
 
     def build_graph(self, corpus: Dict[str, str]):
-        """Constrói o Grafo Bipartido de Conhecimento Entidades <-> Documentos/Chunks."""
+        """Constrói o grafo bipartido lexical Entidades <-> Documentos/Chunks."""
         self.entity_to_docs.clear()
         self.doc_to_entities.clear()
         self.entity_df.clear()
@@ -86,7 +104,10 @@ class GraphRAGBaseline:
         total = len(corpus)
         for idx, (docid, text) in enumerate(corpus.items(), 1):
             if idx % 1000 == 0 or idx == 1 or idx == total:
-                print(f"[GraphRAG Build] Indexando documento {idx}/{total} ({idx/total*100:.0f}%)...", flush=True)
+                print(
+                    f"[LexicalEntityGraph Build] Indexando documento {idx}/{total} ({idx/total*100:.0f}%)...",
+                    flush=True,
+                )
             entities = self._extract_entities(text)
             for e in entities:
                 self.entity_to_docs[e].add(docid)
@@ -103,9 +124,9 @@ class GraphRAGBaseline:
 
     def search_single(self, query_text: str, top_k: int = 10) -> List[Tuple[str, float]]:
         """
-        Executa Graph Walk para uma query:
+        Executa Graph Walk lexical para uma query:
         1. Localiza entidades da query no grafo e computa ativação direta via IDF.
-        2. Realiza expansão 2-hop por co-ocorrência de entidades (Knowledge Graph Walk).
+        2. Realiza expansão 2-hop por co-ocorrência de entidades.
         """
         q_entities = self._extract_entities(query_text)
         direct_docs: Dict[str, float] = defaultdict(float)
@@ -143,7 +164,10 @@ class GraphRAGBaseline:
         total = len(queries)
         for idx, (qid, qtext) in enumerate(queries.items(), 1):
             if idx % 5 == 0 or idx == 1 or idx == total:
-                print(f"[GraphRAG BEIR] Processando query {idx}/{total} ({idx/total*100:.0f}%)...", flush=True)
+                print(
+                    f"[LexicalEntityGraph BEIR] Processando query {idx}/{total} ({idx/total*100:.0f}%)...",
+                    flush=True,
+                )
             ranked = self.search_single(qtext, top_k=top_k)
             results[qid] = {docid: float(score) for docid, score in ranked}
         return results
@@ -155,3 +179,10 @@ class GraphRAGBaseline:
             ranked = self.search_single(qtext, top_k=top_k)
             results[qid] = [docid for docid, _ in ranked]
         return results
+
+
+# Deprecated backward-compatible alias. This baseline is a lightweight
+# regex+spaCy lexical entity co-occurrence graph, NOT Microsoft GraphRAG.
+GraphRAGBaseline = LexicalEntityGraphBaseline
+
+__all__ = ["LexicalEntityGraphBaseline", "GraphRAGBaseline"]

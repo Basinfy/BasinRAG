@@ -7,40 +7,40 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
-**Basinfy’s local hybrid retrieval system:** BM25 + FAISS, with document basins used as a structured briefing map for an LLM.
+**Basinfy’s local hybrid retrieval system:** BM25 + FAISS, with contiguous document sections ("basins") used as a structured briefing map for an LLM.
 
 </div>
 
 ## What BasinRAG does
 
-BasinRAG indexes PDF, Markdown, and TXT documents locally. Its default retrieval ranking fuses sparse BM25 and dense FAISS results with reciprocal rank fusion (RRF). A functional graph groups related chunks into basins that can expand the context sent to a generator; topology does not change the default seed ranking.
+BasinRAG indexes PDF, Markdown, TXT, and Python (`.py`, AST symbol-aware) documents locally. Its default retrieval ranking (`hybrid_rrf`) fuses vectorized NumPy CSR BM25 and persisted FAISS dense search with weighted reciprocal rank fusion (RRF), plus TF\*IDF pseudo-relevance query expansion on chunked long-document indexes. Sequential cosine-drop segmentation groups contiguous 3–30 chunk slices ("basins", linear paths built in $O(N)$ time) to expand and pack context around retrieved seeds via `SubmodularBudgetPacker` and `prune_redundant_texts()`; topology does not reorder default seeds.
 
 | Capability | Role |
 | :--- | :--- |
-| Local hybrid retrieval | BM25 finds exact terms and IDs; FAISS finds semantic matches; RRF fuses their ranks. |
-| Briefing structure | Basin hubs and neighbors can add context around retrieved seeds. |
-| Local indexing | No LLM entity extraction or community-summary pass is required to build an index. |
-| Snapshot persistence | Immutable generations are written under `.basinrag/builds/` and published through `current.json`. |
+| Local hybrid retrieval | Vectorized CSR BM25 finds exact terms and code identifiers; persisted FAISS (`FlatIP` / `HNSW`) finds semantic matches; weighted RRF fuses their ranks. |
+| Briefing structure | Contiguous section slices ("basins") supply ordered sibling context around retrieved seeds, compacted to token budgets via `SubmodularBudgetPacker` and deduplication. |
+| Local incremental indexing | Zero LLM calls required at index time. `ingest()` and `sync()` update only added, modified, or removed sources while reusing untouched nodes and embeddings. |
+| Compact atomic snapshots | Immutable generations under `.basinrag/builds/<build_id>/` store a single `basins.json`, persisted `faiss.index`, and SHA-256 manifests published via `current.json` and loaded in a single pass. |
 
-`experimental_topology` is an opt-in ranking mode. It is not the production default and should be evaluated by ablation on the same candidate set before use.
+`experimental_topology` and `hybrid_topo_rrf` are opt-in ranking modes. Neither is the production default; on controlled QASPER ablations, topology did not clear the project's pre-registered `+0.01` nDCG@10 gate threshold.
 
 ## Architecture
 
 ```mermaid
 graph TD
     subgraph Ingest
-        A[PDF / MD / TXT] --> B[Chunk + embed]
-        B --> C[Functional graph]
-        C --> D[FAISS]
-        C --> E[BM25]
-        C --> F[Basins — briefing map]
+        A[PDF / MD / TXT / PY AST] --> B[Adaptive chunk + embed]
+        B --> C[Sequential cosine-drop segments — O(N)]
+        C --> D[Persisted FAISS index]
+        C --> E[Vectorized CSR BM25]
+        C --> F[Single-file basins.json — briefing map]
     end
     subgraph Query
-        Q[Query] --> R[BM25 + FAISS]
-        R --> S[RRF — default ranking]
+        Q[Query] --> R[BM25 + FAISS — single filter pass]
+        R --> S[Weighted RRF — default ranking]
         S --> T[Optional reranker — opt-in, chunked indexes only]
         T --> U[Retrieved seeds]
-        U --> V[Optional basin context expansion]
+        U --> V[Optional basin sibling hydration + submodular/dedup packing]
         V --> W[BriefingPacket → LLM]
     end
 ```
@@ -65,13 +65,13 @@ rag.ingest("./my_documents")
 docs = rag.query("What is the core working principle?", top_k=5)
 ```
 
-The current reader requires the current snapshot format. Legacy indexes are left untouched; rebuild from original sources into a new, empty `.basinrag` directory before switching over:
+The current reader supports both the compact single-file `basins.json` + persisted `faiss.index` v3 builds and legacy v3 `basins/*.json` snapshots (with automatic FAISS rebuild fallback if absent). Pre-v3 legacy indexes are left untouched; rebuild from original sources into a new, empty `.basinrag` directory before switching over:
 
 ```bash
 basinrag reindex ./my_documents --storage-dir ./.basinrag
 ```
 
-`ingest` is additive and idempotent: new sources are added, unchanged sources are no-ops, and changed sources require `sync`. `sync` reflects changes and removals in the selected scope. A failed or racing read does not publish a partial snapshot.
+`ingest` is additive and incremental: new sources are added without re-encoding untouched files, unchanged sources are no-ops, and changed/removed sources are reflected via `sync`. A failed or racing read does not publish a partial snapshot.
 
 ```bash
 basinrag ingest ./docs
@@ -109,9 +109,12 @@ There is no `/v2` prefix. Details: [API reference](docs/API_REFERENCE.md) and [d
 | `BASINRAG_RANKING_MODE` | `hybrid_rrf` | `hybrid_rrf` (default), `hybrid_topo_rrf`, or `experimental_topology` (opt-in). |
 | `BASINRAG_EXPAND_GRAPH` | `false` | Graph expansion without hop/DRF (no-op on flat indexes). |
 | `BASINRAG_TOPO_CHANNEL_BETA` | `0.15` | 3rd-channel weight when `ranking_mode=hybrid_topo_rrf` (`[0, 0.3]`). |
+| `BASINRAG_DOC_AGG_ALPHA` | `0.50` | Multi-chunk document score aggregation (`1.0` restores legacy max; selected on QASPER val, pending held-out confirmation). |
+| `BASINRAG_USE_DIFF_PRF` | `false` | Opt-in directional dense PRF (`diff_reformulate()`, no LLM). |
 | `BASINRAG_USE_RERANK` | `false` | Opt in to the cross-encoder after retrieval on chunked indexes. |
+| `BASINRAG_MAX_CONCURRENCY` | `max(2, min(8, cpu_count))` | Configurable async concurrency limit for query/chat execution (`>= 1`). |
 | `BASINRAG_LLM_TIMEOUT` | unset | Optional request timeout (seconds) for Ollama / OpenAI clients. |
-| `BASINRAG_CHUNK_SIZE` | `512` | Legacy chunk size in characters. |
+| `BASINRAG_CHUNK_SIZE` | `512` | Legacy chunk size in characters (short docs `<= 4000` chars). |
 | `BASINRAG_CHUNK_OVERLAP` | `128` | Legacy overlap in characters. |
 | `BASINRAG_CHUNK_SIZE_TOKENS` | unset | Optional token-based chunk limit, bounded by encoder capacity. |
 | `BASINRAG_CHUNK_OVERLAP_TOKENS` | unset | Optional token overlap; requires token chunk size. |
@@ -137,9 +140,9 @@ The API requires a key at startup unless `BASINRAG_ENV=local_dev` and `BASINRAG_
 
 ## Evaluation
 
-Benchmark artifacts already in the repository are historical and may predate the current source changes. Do not treat them as a current release score. Re-run each evaluation into a fresh output directory; the report should include the revision, model, corpus/split, configuration, requested tasks, and successful tasks. Never aggregate stale task files or report an incomplete run as a complete mean.
+**No official quantitative release score is declared for this revision.** Historical benchmark artifacts and manuscripts in `paper/` predate the current implementation and must not be cited as current release scores. Re-run each evaluation into a fresh output directory with revision, model, corpus/split, configuration, requested/completed tasks, and **both search-only and end-to-end latency including query encoding** (`encode_ms`, `search_ms`, `total_e2e_ms`, `p50_ms`, `p95_ms`). Never aggregate stale task files or report an incomplete run as a complete mean.
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the reproduction protocol and [docs/EVAL.md](docs/EVAL.md) for gate commands and single-task measurements. SWE-bench file-retrieval metrics are not SWE-bench `% Resolved`; only patches evaluated by the official Docker harness support that claim.
+See [BENCHMARKS.md](BENCHMARKS.md) for the reproduction protocol and [docs/EVAL.md](docs/EVAL.md) for gate commands, latency breakdowns (including CPU query encoding: `50.9 ms/q` SciFact, `55.2 ms/q` QASPER `hybrid_rrf`, `68.1 ms/q` QASPER `hybrid_topo_rrf`), and SWE-bench retrieval measurements (noting that file-retrieval metrics are **not** SWE-bench `% Resolved` — `0%` patches have been executed in the official Docker harness — and that the bundled `LexicalEntityGraphBaseline` / deprecated alias `GraphRAGBaseline` is a lightweight regex+spaCy lexical co-occurrence baseline, **not** Microsoft GraphRAG).
 
 ## Documentation
 

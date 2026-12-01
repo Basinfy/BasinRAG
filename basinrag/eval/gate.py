@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import math
 import statistics
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -27,8 +29,84 @@ LONGDOC_TOPO_GAIN_MIN = 0.01
 LONGDOC_ENCODER_SLACK = 0.01
 MIN_MEDIAN_BASIN = 3.0
 MAX_SINGLETON_FRAC = 0.40
+DEFAULT_FULL_POOL_CE_SIZE = 50
 
 QUERY_PROMPT = _SHARED_QUERY_PROMPT
+
+
+def _percentile(sorted_vals: Sequence[float], q: float) -> float:
+    """Linear-interpolated percentile in [0, 1] over a pre-sorted sequence."""
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, float(q))) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = pos - lo
+    return float(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]))
+
+
+def latency_quantiles_ms(samples_ms: Sequence[float]) -> Dict[str, float]:
+    """Return mean, p50, p95, and max latency in milliseconds."""
+    cleaned = sorted(float(x) for x in samples_ms)
+    if not cleaned:
+        return {"mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0}
+    return {
+        "mean_ms": sum(cleaned) / len(cleaned),
+        "p50_ms": _percentile(cleaned, 0.50),
+        "p95_ms": _percentile(cleaned, 0.95),
+        "max_ms": cleaned[-1],
+    }
+
+
+def summarize_e2e_latency(
+    encode_ms: Sequence[float],
+    search_ms: Sequence[float],
+) -> Dict[str, Any]:
+    """Summarize end-to-end query latency including query encoding and search.
+
+    Always computes ``total_e2e_ms`` = ``encode_ms + search_ms`` per query along
+    with ``p50_ms`` and ``p95_ms`` quantiles so benchmark reports never omit
+    query-encoding cost.
+    """
+    enc = [float(x) for x in encode_ms]
+    srch = [float(x) for x in search_ms]
+    if len(enc) != len(srch):
+        raise ValueError(
+            f"encode_ms ({len(enc)}) and search_ms ({len(srch)}) must have equal length"
+        )
+    if not enc:
+        return {
+            "n_queries": 0,
+            "encode_ms": 0.0,
+            "search_ms": 0.0,
+            "total_e2e_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "encode_p50_ms": 0.0,
+            "encode_p95_ms": 0.0,
+            "search_p50_ms": 0.0,
+            "search_p95_ms": 0.0,
+        }
+    totals = [e + s for e, s in zip(enc, srch)]
+    enc_q = latency_quantiles_ms(enc)
+    srch_q = latency_quantiles_ms(srch)
+    tot_q = latency_quantiles_ms(totals)
+    return {
+        "n_queries": len(enc),
+        "encode_ms": enc_q["mean_ms"],
+        "search_ms": srch_q["mean_ms"],
+        "total_e2e_ms": tot_q["mean_ms"],
+        "p50_ms": tot_q["p50_ms"],
+        "p95_ms": tot_q["p95_ms"],
+        "encode_p50_ms": enc_q["p50_ms"],
+        "encode_p95_ms": enc_q["p95_ms"],
+        "search_p50_ms": srch_q["p50_ms"],
+        "search_p95_ms": srch_q["p95_ms"],
+    }
 
 
 def recall_at_k(retrieved: Sequence[str], relevant: Set[str], k: int = 10) -> float:
@@ -279,6 +357,7 @@ class GateSearcher:
         *,
         use_diff_prf: bool = False,
         doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA,
+        ce_pool_size: Optional[int] = None,
     ):
         rag._ensure_retriever(search_type="hybrid", top_k=50)
         self.rag = rag
@@ -291,11 +370,16 @@ class GateSearcher:
         self.query_prompt = query_prompt
         self.use_diff_prf = bool(use_diff_prf)
         self.doc_agg_alpha = float(doc_agg_alpha)
+        if ce_pool_size is not None and int(ce_pool_size) <= 0:
+            raise ValueError("ce_pool_size must be a positive integer")
+        self.ce_pool_size: Optional[int] = int(ce_pool_size) if ce_pool_size is not None else None
         self._q_cache: Dict[str, Any] = {}
+        self._encode_ms_cache: Dict[str, float] = {}
 
     def encode(self, query: str):
         key = query
         if key not in self._q_cache:
+            t0 = time.perf_counter()
             text = f"{self.query_prompt}{query}" if self.query_prompt else query
             emb = self.encoder.encode(text)
             import numpy as np
@@ -303,18 +387,35 @@ class GateSearcher:
             n = float((emb ** 2).sum()) ** 0.5
             if n > 0:
                 emb = emb / n
+            self._encode_ms_cache[key] = (time.perf_counter() - t0) * 1000.0
             self._q_cache[key] = emb
         return self._q_cache[key]
 
-    def search(self, query: str, system: str, top_k: int = 10) -> List[str]:
-        if system not in SYSTEMS:
-            raise ValueError(f"unknown system {system}")
+    def encode_latency_ms(self, query: str) -> float:
+        """Return measured query-encoding time in ms (encoding first if uncached)."""
+        if query not in self._encode_ms_cache:
+            self.encode(query)
+        return float(self._encode_ms_cache.get(query, 0.0))
+
+    def _run_search(
+        self,
+        query: str,
+        system: str,
+        top_k: int,
+        emb: Any,
+    ) -> List[str]:
         use_hop = system in ("hybrid_min_topo", "basinrag_full")
         use_topo_rrf = system == "hybrid_min_topo_rrf"
         use_rerank = system in ("hybrid_min_rerank", "basinrag_full")
-        emb = self.encode(query)
         long_doc = not index_is_flat(self.engine)
         candidate_k = HybridSearch.resolve_candidate_k(top_k, long_doc=long_doc)
+        full_pool_ce = (
+            use_rerank
+            and self.reranker is not None
+            and long_doc
+            and self.ce_pool_size is not None
+        )
+        ce_pool_k = max(top_k, self.ce_pool_size) if (full_pool_ce and self.ce_pool_size is not None) else None
 
         if system == "encoder_pure":
             hits = self.local.dense_hits(emb, top_k=candidate_k)
@@ -330,9 +431,14 @@ class GateSearcher:
                         })
         else:
             # Gate protocol: hop missing=penalty; no graph expand (avoids kNN leakage on flat SciFact).
+            effective_candidate_k = (
+                max(candidate_k, HybridSearch.resolve_candidate_k(ce_pool_k, long_doc=True))
+                if ce_pool_k is not None
+                else candidate_k
+            )
             search_kwargs: Dict[str, Any] = {
                 "top_k": top_k,
-                "candidate_k": candidate_k,
+                "candidate_k": effective_candidate_k,
                 "use_hop_prior": use_hop,
                 "use_confidence_gate": False,
                 "hop_missing": "penalty",
@@ -340,6 +446,11 @@ class GateSearcher:
                 "use_topo_channel": use_topo_rrf,
                 "topo_channel_beta": 0.15,
             }
+            if ce_pool_k is not None:
+                # Full-pool CE reranks the unique-document RRF pool (up to ce_pool_size,
+                # e.g. 50) instead of truncating to ~10 child leaves first.
+                search_kwargs["document_pool"] = True
+                search_kwargs["max_docs"] = ce_pool_k
             if self.use_diff_prf:
                 search_kwargs["use_diff_prf"] = True
             if self.doc_agg_alpha != DOC_AGG_DEFAULT_ALPHA:
@@ -350,12 +461,58 @@ class GateSearcher:
                 **search_kwargs,
             )
 
-        if use_rerank and self.reranker and hits and not index_is_flat(self.engine):
-            hits = self._rerank(query, hits, top_k=min(len(hits), max(25, top_k)))
+        if use_rerank and self.reranker and hits and long_doc:
+            if ce_pool_k is not None:
+                hits = self._rerank(
+                    query,
+                    hits,
+                    top_k=min(len(hits), max(ce_pool_k, top_k)),
+                    pool_size=ce_pool_k,
+                )
+            else:
+                hits = self._rerank(query, hits, top_k=min(len(hits), max(25, top_k)))
         return collapse_to_docs(self.engine, hits, top_k)
 
-    def _rerank(self, query: str, hits: List[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
-        rerank_count = min(len(hits), max(25, top_k))
+    def search(self, query: str, system: str, top_k: int = 10) -> List[str]:
+        if system not in SYSTEMS:
+            raise ValueError(f"unknown system {system}")
+        emb = None if system == "bm25_pure" else self.encode(query)
+        return self._run_search(query, system, top_k, emb)
+
+    def search_with_timing(
+        self,
+        query: str,
+        system: str,
+        top_k: int = 10,
+    ) -> Tuple[List[str], Dict[str, float]]:
+        """Run ``search`` and return per-query encode, search, and total E2E latency (ms)."""
+        if system not in SYSTEMS:
+            raise ValueError(f"unknown system {system}")
+        if system == "bm25_pure":
+            emb = None
+            encode_ms = 0.0
+        else:
+            emb = self.encode(query)
+            encode_ms = float(self._encode_ms_cache.get(query, 0.0))
+        t0 = time.perf_counter()
+        docs = self._run_search(query, system, top_k, emb)
+        search_ms = (time.perf_counter() - t0) * 1000.0
+        return docs, {
+            "encode_ms": encode_ms,
+            "search_ms": search_ms,
+            "total_e2e_ms": encode_ms + search_ms,
+        }
+
+    def _rerank(
+        self,
+        query: str,
+        hits: List[Dict[str, Any]],
+        top_k: int,
+        *,
+        pool_size: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        limit = max(int(pool_size), top_k) if pool_size is not None else max(25, top_k)
+        rerank_count = min(len(hits), limit)
         head = hits[:rerank_count]
         tail = hits[rerank_count:]
         passages = [h.get("text") or self.engine.graph.nodes[h["id"]].get("text", "") for h in head]
@@ -378,15 +535,33 @@ def evaluate_system(
     qrels: Dict[str, Set[str]],
     system: str,
     top_k: int = 10,
-) -> Tuple[Dict[str, float], Dict[str, List[str]]]:
+    *,
+    include_latency: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, List[str]]]:
     results: Dict[str, List[str]] = {}
     usable = {qid: qrels[qid] for qid in queries if qid in qrels and qrels[qid]}
     total = len(usable)
+    encode_samples: List[float] = []
+    search_samples: List[float] = []
     for i, qid in enumerate(usable, 1):
         if i == 1 or i == total or i % 50 == 0:
             print(f"  [{system}] {i}/{total}", flush=True)
-        results[qid] = searcher.search(queries[qid], system, top_k=top_k)
-    return aggregate_metrics(usable, results, k=top_k), results
+        if include_latency and hasattr(searcher, "search_with_timing"):
+            docs, timing = searcher.search_with_timing(queries[qid], system, top_k=top_k)
+            results[qid] = docs
+            encode_samples.append(timing["encode_ms"])
+            search_samples.append(timing["search_ms"])
+        elif include_latency:
+            t0 = time.perf_counter()
+            results[qid] = searcher.search(queries[qid], system, top_k=top_k)
+            encode_samples.append(0.0)
+            search_samples.append((time.perf_counter() - t0) * 1000.0)
+        else:
+            results[qid] = searcher.search(queries[qid], system, top_k=top_k)
+    metrics: Dict[str, Any] = dict(aggregate_metrics(usable, results, k=top_k))
+    if include_latency:
+        metrics["latency"] = summarize_e2e_latency(encode_samples, search_samples)
+    return metrics, results
 
 
 def write_json(path: Path, payload: Dict[str, Any]) -> None:

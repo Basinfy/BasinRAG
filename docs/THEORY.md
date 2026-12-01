@@ -1,57 +1,58 @@
-# RAG Topológico: A Teoria das Bacias de Atração no BasinRAG
+# Estrutura Sequencial e "Bacias" no BasinRAG
 
-As bacias estruturam a **vizinhança de contexto** (briefing). Em corpora flat (1 documento = 1 nó), $h(v)=0$. Números de ranking: [BENCHMARKS](../BENCHMARKS.md).
+As "bacias" no BasinRAG estruturam a **vizinhança de contexto** (briefing) a partir de segmentação sequencial contígua por queda de cosseno. Em corpora flat (1 documento = 1 nó), cada nó forma uma seção unitária com $h(v)=0$. Protocolo e resultados empíricos: [BENCHMARKS](../BENCHMARKS.md) e [EVAL](EVAL.md).
 
-Este documento delineia a fundamentação matemática subjacente ao **BasinRAG**, elucidando as propriedades de partições estruturais em grafos funcionais quando comparadas a grafos de co-ocorrência estocásticos.
+Este documento descreve com precisão o que o código implementa (sem extrapolar afirmações teóricas além do código) e por que a estrutura sequencial é usada como mapa de briefing em vez de substituir o ranking híbrido padrão.
 
-## 1. Dinâmica de Conectividade em Grafos Baseados em Co-ocorrência
+## 1. Motivação: Ruído de Hubs em Grafos de Co-ocorrência
 
-Sistemas de RAG baseados em grafos de conhecimento frequentemente mapeiam relações a partir de extração de entidades e co-ocorrências locais. Em corpora densos, essa modelagem encontra desafios de distribuição de grau em nós centrais, fenômeno conhecido na teoria de redes complexas como **"Hub Congestion"** ou **"Hub Collapse"**.
+Grafos construídos livremente a partir de co-ocorrência lexical ou entidades extraídas tendem a criar hubs de grau muito alto em termos frequentes (ex.: identificadores utilitários em código ou termos genéricos em artigos). Caminhadas multi-hop não controladas sobre esses hubs tendem a dispersar a ativação para trechos pouco relacionados (*hub congestion*).
 
-### 1.1 Concentração em Hubs Hiperconectados
+Para evitar depender de extração probabilística de grafos via LLM na indexação, o BasinRAG adota uma partição determinística e barata derivada da própria ordem sequencial dos chunks do documento.
 
-Em procedimentos de extração automatizada sobre grandes corpora, conceitos genéricos, identificadores utilitários ou termos de alta frequência tendem a acumular um volume desproporcional de arestas de co-ocorrência, formando *hubs hiperconectados*.
+## 2. O que as "Bacias" Realmente São no Código
 
-Quando métodos de difusão ou caminhadas aleatórias (como variantes de PageRank) operam sobre tais estruturas sem restrição de fluxo, a distribuição de probabilidade estacionária pode convergir predominantemente para esses hubs. Isso atenua o sinal dos nós mais específicos (cauda longa), diluindo o contexto em direção a nós de alta centralidade estatística.
+Em `basinrag/core/functional_graph.py`, cada documento é representado por uma sequência ordenada de chunks $v_0, v_1, \dots, v_{m-1}$.
 
-### 1.2 Dispersão em Caminhadas Multi-hop (*Noise Drift*)
+### 2.1 Segmentação Sequencial Contígua por Queda de Cosseno ($\phi$)
 
-Em grafos densamente conectados, a expansão de vizinhança por múltiplos saltos (*multi-hop*) tende a atravessar pontes criadas pelos nós centrais, dispersando a busca para fragmentos contextualmente desvinculados do objetivo da consulta (*Multi-hop Noise Drift*). Esse efeito pode comprometer a precisão da recuperação ao integrar trechos semanticamente heterogêneos.
+O operador de predecessor $\phi: V \to V \cup \{\emptyset\}$ define uma segmentação sequencial contígua (equivalente a TextTiling / chunking semântico em 1D):
 
-## 2. Dinâmica de Bacias de Atração
+- Começa-se uma nova seção no primeiro chunk ($i = 0$) ou sempre que a similaridade de cosseno entre embeddings consecutivos cai abaixo do limiar $\theta_{\text{sim}} = 0.55$ (respeitando o tamanho mínimo de seção $L_{\min} = 3$ chunks) ou quando o comprimento da seção atinge $L_{\max} = 30$ chunks.
+- Para o primeiro chunk de cada seção (a âncora / "atrator" $A_i$), $\phi(A_i) = \emptyset$.
+- Para os demais chunks da seção, $\phi(v_i) = v_{i-1}$.
 
-O BasinRAG mitiga a dispersão contextual modelando o espaço de busca através de partições estruturais orientadas pela própria topologia do documento original.
+Como cada nó tem no máximo um predecessor e no máximo um sucessor na cadeia sequencial (grau de saída $\le 1$ e grau de entrada $\le 1$), cada "bacia" $B(A_i)$ é geometricamente um **caminho linear contíguo de 3 a 30 chunks** pertencentes ao mesmo documento, e a árvore reversa ($\rho$-tree) é a cadeia invertida enraizada no início da seção $A_i$.
 
-Ao invés de derivar a topologia estocasticamente pelo vocabulário, definimos um espaço mapeado onde a estrutura de leitura gera a métrica fundamental de ancoramento semântico. Cada sub-árvore da documentação flui logicamente para suas conclusões ou raízes conceituais. 
+### 2.2 Deslocamento na Seção ($h(v)$) e Confinamento de Briefing
 
-Nós denotamos a estrutura de **Bacias de Atração** onde todo segmento menor inevitavelmente se funde sob a âncora do seu ancestral estrutural (o Sumidouro, $A_i$). 
-Desta forma, a contração para atratores confina o raio de expansão da pesquisa. Quando uma busca intra-bacia aciona as vizinhanças, ela é restrita ao limite $B(A_i)$. O confinamento determinístico preserva a lógica do autor, assegurando isolamento semântico transversal. A busca não se dissipa aleatoriamente por tokens de alta centralidade léxica.
+A profundidade $h(v)$ é simplesmente o **deslocamento 0-based** do chunk $v$ dentro da sua fatia contígua ($h(A_i) = 0$ no início da seção). No modo de produção `hybrid_rrf`, $h(v)$ **não altera o score das sementes**: depois que BM25 + FAISS + RRF elegem as sementes, o `brief()` hidrata os irmãos da mesma fatia contígua (ordenados por `hops` crescente e coesão decrescente, sujeitos ao orçamento do `SubmodularBudgetPacker` e à deduplicação `prune_redundant_texts()`).
 
-## 3. Árvores $\rho$ e Decaimento Exponencial de Hops
+## 3. Heurísticas Topológicas Opt-in (Fora do Padrão de Produção)
 
-> Esta fórmula descreve o ranking **`experimental_topology`**. Em produção (`hybrid_rrf`) o RRF ordena as sementes; $h(v)$ estrutura o briefing, não o score. Em corpora flat, $h(v)=0$ e o prior seria identidade mesmo se ligado.
+> [!NOTE]
+> Os mecanismos abaixo são **opt-in** (`experimental_topology` ou `hybrid_topo_rrf`). Nas ablações controladas no QASPER (`docs/EVAL.md`), nenhum deles atingiu o critério pré-registrado de ganho `+0.01` nDCG@10 sobre `hybrid_rrf`, e o ranking padrão permanece BM25 + FAISS RRF.
 
-Como não dependemos de extração probabilística de grafos densos, a árvore de predecessores intrafamiliar $\rho$ nos entrega uma coordenada exata de quão profundo é o nó pesquisado perante seu centro contextual.
+### 3.1 Peso Exponencial de Deslocamento (`experimental_topology`)
 
-Introduzimos a função de profundidade topológica $h(v)$, representando a contagem de saltos necessários na árvore $\rho$ para atingir o atrator a partir do fragmento $v$.
+No modo experimental (`apply_hop_prior`), os scores RRF recebem uma atenuação heurística pelo deslocamento $h(v)$ dentro da seção:
 
-No modo experimental, para a agregação de score, aplica-se o prior de suavização exponencial topológica:
+$$ S_{\text{exp}}(v) = S_{\text{RRF}}(v) \cdot \left( \omega_{\min} + (1 - \omega_{\min}) \cdot \exp(-h(v) \cdot \lambda) \right) $$
 
-$$ S_{\text{topológico}}(v) = S_{\text{RRF}}(v) \cdot \left( \omega_{\min} + (1 - \omega_{\min}) \cdot \exp(-h(v) \cdot \lambda) \right) $$
+com piso $\omega_{\min} = 0.70$ e decaimento $\lambda = 0.35$. Trata-se de uma **ponderação heurística de posição na seção** (não de um prior bayesiano formal): ela favorece levemente chunks próximos ao início da fatia enquanto preserva um piso de 70% para evidências no final da seção. Em corpora flat ($h(v) = 0$), o fator reduz-se à identidade `1.0`. No mesmo modo experimental, `multi_signal_drf` combina sinais normalizados por uma função `tanh` monótona limitada (`0.5 + 0.5 * tanh(x - 0.5)`).
 
-**Justificativa Matemática:** A constante de decaimento $\lambda = 0.35$ regula a taxa de atenuação semântica por desvio da âncora central, enquanto o piso convexo $\omega_{\min} = 0.70$ impede a anulação de evidências léxicas e semânticas cruciais situadas nas extremidades de seções extensas ($h \gg 1$). Fragmentos periféricos requerem uma confiança vetorial crua $S_{\text{RRF}}$ superior para superarem o prior da raiz $A_i$, onde $h(A_i) = 0$. Esse prior age como um regularizador bayesiano local contra fragmentação contextual e previne o *Multi-hop Noise Drift*.
+### 3.2 Ativação BFS 3-Hop Penalizada por Grau (`hybrid_topo_rrf`)
 
-## 4. Comparação Formal de Complexidade
+O modo opt-in `hybrid_topo_rrf` acrescenta um 3º canal RRF (`TopoFeatureEncoder`, peso $\beta = 0.15$) combinando:
+- deslocamento na seção ($h$),
+- coesão da bacia,
+- **`compute_hub_penalized_flux`**: uma **ativação por espalhamento BFS de até 3 saltos penalizada por grau** ($1/\sqrt{\deg}$ por salto, ignorando atalhos `virtual-edge` — **não** é difusão espectral nem operador Laplaciano), e
+- similaridade com o embedding do resumo L3 da bacia quando existente (com fallback explícito para o embedding L0 da âncora da seção quando L3 está ausente).
 
-Na literatura de recuperação estruturada em grafos, podemos analisar o comportamento assintótico de modelos probabilísticos comunitários em contraste com grafos funcionais determinísticos:
+No modo `local`, `TopologicalLocalSearch` executa Personalized PageRank (15 iterações de método das potências) confinado ao subgrafo das top-3 bacias das sementes.
 
-**Modelos Baseados em Clustering e Centralidade em Grafos de Co-ocorrência**
-Para identificar agrupamentos comunitários, tais abordagens utilizam rotinas de particionamento hierárquico (Leiden ou Louvain) ou cálculo de centralidade de autovetor.
-O limite inferior para essas rotinas em grafos reais é tipicamente $O(|E| \log |V|)$, podendo alcançar $O(|V|^2)$ em redes densas, gerando custo de construção proporcionalmente elevado em grandes corpora.
+## 4. Complexidade Real de Construção
 
-**BasinRAG (Grafo Funcional Estrito)**
-A geração da subestrutura baseia-se num Grafo Funcional $\phi: V \to V \cup \{\emptyset\}$. A geração da partição das bacias de atração restringe-se inteiramente ao processamento topológico seqüencial. Por conseguinte:
-* O número de arestas restringe-se estritamente a $|E| \le |V|$.
-* A construção requer um mapeamento direto de predecessores lineares. 
-
-Resultando em complexidade temporal de construção $O(N)$ em relação ao volume de ingestão, com garantia determinística de partição e preservação do fluxo local com baixa latência.
+- **Detecção de atratores (`detect_attractors`):** DFS iterativo de 3 estados em tempo **$O(|V|)$** e espaço **$O(|V|)$** (não Floyd $O(1)$-espaço), com quebra determinística de ciclos.
+- **Partição em bacias e $\rho$-trees (`partition_into_basins` / `rho_parent_child`):** cada bacia itera estritamente sobre o próprio conjunto de membros `member_set` com lookup direto no mapa `successor`, garantindo complexidade total **$O(N)$** no número de chunks (tanto em corpora fatiados quanto em corpora flat com $B = N$ bacias).
+- **Custo dominante de indexação:** em CPU local, a geração de embeddings densos (`BAAI/bge-base-en-v1.5`) domina amplamente o tempo de ingestão (>95% do wall-clock em testes de 1M tokens); a construção da partição sequencial e do BM25 CSR representa uma fração pequena e linear no número de chunks.

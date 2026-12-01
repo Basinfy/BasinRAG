@@ -1,11 +1,18 @@
 """
-BasinRAG vs GraphRAG Head-to-Head Comparative Benchmark on SWE-bench Lite.
+BasinRAG vs LexicalEntityGraphBaseline Head-to-Head Comparative Benchmark on SWE-bench Lite.
+
+NOTE: The comparison baseline is ``LexicalEntityGraphBaseline`` (a lightweight
+regex + spaCy lexical entity co-occurrence graph with IDF 2-hop spreading
+activation, zero dense embeddings, zero LLM calls) — NOT Microsoft GraphRAG.
+Both systems are fed the **exact same chunk corpus** so there is no asymmetric
+AST-chunking advantage.
+
 Measures:
 - Hit@1, Hit@5, Hit@10
 - Recall@10
 - MRR (Mean Reciprocal Rank)
 - Graph Build Time (s)
-- Retrieval Latency (ms)
+- End-to-end Retrieval Latency (ms)
 """
 from __future__ import annotations
 
@@ -14,15 +21,119 @@ import json
 import time
 import argparse
 from pathlib import Path
-from typing import List, Dict, Any, Optional, TypedDict
+from typing import List, Dict, Any, Optional, Tuple, TypedDict
 from collections import defaultdict
 
 from ..factory import BasinRAG
 from ..logging_config import setup_logging
-from .swebench import SWEBenchEvaluator, SWEBenchInstance, CodeRepoIngestor, _normalise_repo_path
-from .graphrag_baseline import GraphRAGBaseline
+from .swebench import SWEBenchEvaluator, SWEBenchInstance, _normalise_repo_path
+from .graphrag_baseline import LexicalEntityGraphBaseline, GraphRAGBaseline
 
 logger = setup_logging()
+
+SKIP_REPO_DIRS = frozenset(
+    {".git", ".basinrag", "__pycache__", "tests", "testing", "test", "docs", ".tox", "venv", ".env"}
+)
+
+
+def collect_shared_code_chunks(
+    repo_dir: Path,
+    *,
+    chunk_size: int = 1200,
+    chunk_overlap: int = 150,
+) -> Tuple[List[Dict[str, Any]], Dict[str, str], Dict[str, str]]:
+    """Extract identical text chunks for both BasinRAG and LexicalEntityGraphBaseline.
+
+    Using one shared splitter guarantees strict chunking parity (no AST symbol /
+    call-graph metadata advantage granted exclusively to one system).
+    """
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\nclass ", "\ndef ", "\n\n", "\n", " "],
+    )
+
+    code_files: List[Path] = []
+    for root, dirs, files in os.walk(repo_dir):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_REPO_DIRS and not d.startswith("."))
+        for file in sorted(files):
+            if file.endswith(".py") and not file.startswith("test_") and not file.endswith("_test.py"):
+                code_files.append(Path(root) / file)
+
+    shared_chunks: List[Dict[str, Any]] = []
+    corpus_dict: Dict[str, str] = {}
+    chunk_to_file: Dict[str, str] = {}
+
+    for code_path in code_files:
+        rel_path = code_path.relative_to(repo_dir).as_posix()
+        try:
+            content = code_path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        splits = splitter.split_text(content)
+        for idx, text in enumerate(splits):
+            if not text.strip():
+                continue
+            chunk_id = f"{rel_path}#{idx}"
+            shared_chunks.append(
+                {
+                    "id": chunk_id,
+                    "source": rel_path,
+                    "file_path": rel_path,
+                    "chunk_index": idx,
+                    "text": text,
+                }
+            )
+            corpus_dict[chunk_id] = text
+            chunk_to_file[chunk_id] = rel_path
+
+    return shared_chunks, corpus_dict, chunk_to_file
+
+
+def ingest_shared_chunks_into_basinrag(
+    rag: BasinRAG,
+    shared_chunks: List[Dict[str, Any]],
+) -> int:
+    """Ingest the exact shared chunk corpus into BasinRAG without AST-only extras."""
+    from ..indexer.condensation import node_layers
+
+    if not shared_chunks:
+        return 0
+
+    texts = [str(chunk["text"]) for chunk in shared_chunks]
+    embeddings = rag.ingestor.encoder.encode(
+        texts,
+        batch_size=64,
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    )
+
+    nodes: List[Dict[str, Any]] = []
+    for chunk, emb in zip(shared_chunks, embeddings):
+        text = str(chunk["text"])
+        rel_path = str(chunk["file_path"])
+        layers = node_layers(text)
+        nodes.append(
+            {
+                "id": str(chunk["id"]),
+                "text": text,
+                "embedding": emb,
+                "source": rel_path,
+                "chunk_index": int(chunk["chunk_index"]),
+                "l1": layers["l1"],
+                "l2": layers["l2"],
+                "metadata": {"file_path": rel_path, "doc_id": rel_path},
+            }
+        )
+
+    rag.engine.encoder_model = rag.config.encoder_model
+    rag.engine.build_graph(nodes)
+    rag.engine.partition_into_basins()
+    rag._attach_bm25()
+    rag.retriever = None
+    return len(nodes)
 
 
 _SystemMetrics = TypedDict(
@@ -46,8 +157,8 @@ class _ComparisonMetrics(TypedDict):
 
 class ComparativeBenchmarker:
     """
-    Executa o benchmark empírico comparativo BasinRAG vs GraphRAG
-    sob condições 100% idênticas no SWE-bench Lite.
+    Executa o benchmark comparativo BasinRAG vs LexicalEntityGraphBaseline
+    no SWE-bench Lite usando chunks estritamente idênticos para ambos os sistemas.
     """
     def __init__(self, workspace_root: str = ".basinrag/swebench_workspaces"):
         self.evaluator = SWEBenchEvaluator(workspace_root)
@@ -142,58 +253,34 @@ class ComparativeBenchmarker:
 
                 repo_dir = self.evaluator.workspace.prepare_repo(first.repo, first.base_commit)
 
-                # 1. Coleta os chunks de código brutos (idênticos para ambos)
-                from langchain_text_splitters import RecursiveCharacterTextSplitter
-                splitter = RecursiveCharacterTextSplitter(
-                    chunk_size=1200,
-                    chunk_overlap=150,
-                    separators=["\nclass ", "\ndef ", "\n\n", "\n", " "],
+                # 1. Coleta os chunks de código compartilhados (estritamente idênticos para ambos)
+                shared_chunks, corpus_dict, chunk_to_file = collect_shared_code_chunks(repo_dir)
+                logger.info(
+                    f"Corpus compartilhado extraído: {len(corpus_dict)} chunks de "
+                    f"{len(set(chunk_to_file.values()))} arquivos Python."
                 )
 
-                skip_dirs = {".git", ".basinrag", "__pycache__", "tests", "testing", "test", "docs", ".tox", "venv", ".env"}
-                code_files = []
-                for root, dirs, files in os.walk(repo_dir):
-                    dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".")]
-                    for file in files:
-                        if file.endswith(".py") and not file.startswith("test_") and not file.endswith("_test.py"):
-                            code_files.append(Path(root) / file)
-
-                corpus_dict: Dict[str, str] = {}
-                chunk_to_file: Dict[str, str] = {}
-
-                for code_path in code_files:
-                    rel_path = code_path.relative_to(repo_dir).as_posix()
-                    try:
-                        content = code_path.read_text(encoding="utf-8", errors="ignore")
-                    except Exception:
-                        continue
-                    splits = splitter.split_text(content)
-                    for idx, text in enumerate(splits):
-                        chunk_id = f"{rel_path}#{idx}"
-                        corpus_dict[chunk_id] = text
-                        chunk_to_file[chunk_id] = rel_path
-
-                logger.info(f"Corpus extraído: {len(corpus_dict)} chunks de {len(code_files)} arquivos Python.")
-
-                # 2. Constrói Índice BasinRAG
+                # 2. Constrói Índice BasinRAG a partir dos mesmos chunks
                 t0_basin = time.perf_counter()
                 rag = BasinRAG.create(
                     load_existing_index=False,
                     storage_dir=f".basinrag/eval_temp_{first.repo.replace('/', '_')}",
                 )
                 try:
-                    CodeRepoIngestor.ingest_codebase(rag, repo_dir)
+                    ingest_shared_chunks_into_basinrag(rag, shared_chunks)
                     basin_build_time = time.perf_counter() - t0_basin
                     metrics["basinrag"]["build_times_s"].append(basin_build_time)
-                    logger.info(f"[BasinRAG] Grafo de Bacias Topológicas construído em {basin_build_time:.2f}s")
+                    logger.info(f"[BasinRAG] Índice híbrido + bacias construído em {basin_build_time:.2f}s")
 
-                    # 3. Constrói Índice GraphRAG
+                    # 3. Constrói Índice LexicalEntityGraphBaseline a partir dos mesmos chunks
                     t0_graph = time.perf_counter()
-                    graphrag = GraphRAGBaseline()
-                    graphrag.build_graph(corpus_dict)
+                    lexical_baseline = LexicalEntityGraphBaseline()
+                    lexical_baseline.build_graph(corpus_dict)
                     graph_build_time = time.perf_counter() - t0_graph
                     metrics["graphrag"]["build_times_s"].append(graph_build_time)
-                    logger.info(f"[GraphRAG] Grafo de Conhecimento Entidades construído em {graph_build_time:.2f}s")
+                    logger.info(
+                        f"[LexicalEntityGraphBaseline] Grafo lexical construído em {graph_build_time:.2f}s"
+                    )
 
                     # 4. Avalia instâncias da issue no mesmo repositório
                     for inst in group:
@@ -241,9 +328,9 @@ class ComparativeBenchmarker:
                         metrics["basinrag"]["total_recall"] += basin_recall
                         metrics["basinrag"]["total_mrr"] += basin_mrr
 
-                        # --- Query no GraphRAG ---
+                        # --- Query no LexicalEntityGraphBaseline ---
                         t0_q_graph = time.perf_counter()
-                        graph_ranked_chunks = graphrag.search_single(inst.problem_statement, top_k=top_k * 5)
+                        graph_ranked_chunks = lexical_baseline.search_single(inst.problem_statement, top_k=top_k * 5)
                         graph_latency = (time.perf_counter() - t0_q_graph) * 1000.0
                         metrics["graphrag"]["latencies_ms"].append(graph_latency)
 
@@ -274,6 +361,8 @@ class ComparativeBenchmarker:
                             "instance_id": inst.instance_id,
                             "repo": inst.repo,
                             "ground_truth": list(gt_files),
+                            "baseline_name": LexicalEntityGraphBaseline.BASELINE_LABEL,
+                            "chunking_parity": "shared_recursive_character_1200_150",
                             "basinrag": {
                                 "hit@1": basin_hit1, "hit@5": basin_hit5, "hit@10": basin_hit10,
                                 "recall": basin_recall, "mrr": basin_mrr, "latency_ms": basin_latency,
@@ -296,7 +385,7 @@ class ComparativeBenchmarker:
 
                         print(f"[{total_evaluated}/{len(instances)}] {inst.instance_id} | "
                               f"Basin Hit@10: {b_h10:.1%} (MRR: {b_mrr:.3f}) vs "
-                              f"Graph Hit@10: {g_h10:.1%} (MRR: {g_mrr:.3f})")
+                              f"LexEntity Hit@10: {g_h10:.1%} (MRR: {g_mrr:.3f})")
                 finally:
                     engine = getattr(rag, "engine", None)
                     close_fn = getattr(engine, "close_stores", None) if engine is not None else None
@@ -321,6 +410,8 @@ class ComparativeBenchmarker:
 
         return {
             "instances_evaluated": total_evaluated,
+            "baseline_name": LexicalEntityGraphBaseline.BASELINE_LABEL,
+            "chunking_parity": "shared_recursive_character_1200_150",
             "basinrag": {
                 "hit@1": metrics["basinrag"]["hit@1"] / total_evaluated,
                 "hit@5": metrics["basinrag"]["hit@5"] / total_evaluated,
@@ -347,12 +438,13 @@ class ComparativeBenchmarker:
         b = summary["basinrag"]
         g = summary["graphrag"]
 
-        print("\n" + "=" * 76)
-        print("       RESULTADO COMPARATIVO OFICIAL: BASINRAG vs GRAPHRAG")
-        print(f"       Total de Instâncias Avaliadas: {n} (SWE-bench Lite)")
-        print("=" * 76)
-        print(f"{'Métrica':<25} | {'GraphRAG':<20} | {'BasinRAG':<20} | {'Diferença':<10}")
-        print("-" * 76)
+        print("\n" + "=" * 78)
+        print("  RESULTADO COMPARATIVO: BASINRAG vs LEXICAL ENTITY GRAPH BASELINE")
+        print("  (Baseline regex+spaCy IDF — NÃO é Microsoft GraphRAG; chunks idênticos)")
+        print(f"  Total de Instâncias Avaliadas: {n} (SWE-bench Lite — localização, não % Resolved)")
+        print("=" * 78)
+        print(f"{'Métrica':<25} | {'LexEntityGraph':<20} | {'BasinRAG':<20} | {'Diferença':<10}")
+        print("-" * 78)
 
         def diff_pct(vb, vg):
             delta = vb - vg
@@ -366,11 +458,11 @@ class ComparativeBenchmarker:
         print(f"{'MRR (Mean Recip. Rank)':<25} | {g['mrr']:<20.3f} | {b['mrr']:<20.3f} | {'+' if b['mrr']>=g['mrr'] else ''}{b['mrr'] - g['mrr']:.3f}")
         print(f"{'Latência Média Query':<25} | {g['avg_latency_ms']:<18.1f}ms | {b['avg_latency_ms']:<18.1f}ms | {b['avg_latency_ms'] - g['avg_latency_ms']:+.1f}ms")
         print(f"{'Tempo Médio Build Grafo':<25} | {g['avg_build_time_s']:<18.2f}s | {b['avg_build_time_s']:<18.2f}s | {b['avg_build_time_s'] - g['avg_build_time_s']:+.2f}s")
-        print("=" * 76 + "\n")
+        print("=" * 78 + "\n")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="BasinRAG vs GraphRAG Benchmark Runner")
+    parser = argparse.ArgumentParser(description="BasinRAG vs LexicalEntityGraphBaseline Benchmark Runner")
     parser.add_argument("--repo-filter", type=str, default="pallets/flask,psf/requests,mwaskom/seaborn")
     parser.add_argument("--limit", type=int, default=15)
     parser.add_argument("--top-k", type=int, default=10)
@@ -385,6 +477,16 @@ def main():
         top_k=args.top_k,
         checkpoint_path=args.checkpoint,
     )
+
+
+__all__ = [
+    "ComparativeBenchmarker",
+    "GraphRAGBaseline",
+    "LexicalEntityGraphBaseline",
+    "collect_shared_code_chunks",
+    "ingest_shared_chunks_into_basinrag",
+    "main",
+]
 
 
 if __name__ == "__main__":

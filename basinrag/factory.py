@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict
 import hashlib
 import json
 import os
@@ -7,15 +8,22 @@ import tempfile
 import threading
 
 import numpy as np
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 from .model_revisions import default_huggingface_revision, resolve_huggingface_revision
 from .contracts import RankingMode, SearchType
 from .logging_config import setup_logging
 
 logger = setup_logging()
-from .core.topology import BasinTopologyEngine
+from .core.functional_graph import (
+    detect_attractors,
+    members_by_attractor,
+    reverse_hops,
+    sequential_successor_adaptive,
+)
+from .core.topology import BasinTopologyEngine, TopologicalBasin
 from .core.persistence import BasinPersistence
+from .core.vector_index import VectorIndex
 from .core.llm import UniversalLLM
 from .indexer.ingestor import (
     ADAPTIVE_THRESHOLD_CHARS,
@@ -28,8 +36,12 @@ from .indexer.summarizer import BasinSummarizer
 from .indexer.bm25 import BM25Index, bm25_node_text, current_stemmer_version
 from .retriever.base import BasinRAGRetriever
 from .retriever.fusion import DOC_AGG_DEFAULT_ALPHA, index_is_flat
-from .retriever.briefing import BriefingPacket, compact_code_signature
+from .retriever.briefing import BriefingPacket, compact_code_signature, prune_redundant_texts
 from .retriever.prompts import QUERY_PROMPT, build_rag_prompts
+
+
+def _default_max_concurrency() -> int:
+    return max(2, min(8, os.cpu_count() or 4))
 
 
 @dataclass
@@ -63,6 +75,7 @@ class BasinRAGConfig:
     doc_agg_alpha: float = DOC_AGG_DEFAULT_ALPHA
     enable_background_l3: bool = False
     allow_remote_l3_egress: bool = False
+    max_concurrency: int = field(default_factory=_default_max_concurrency)
 
     @staticmethod
     def load_environment() -> None:
@@ -106,12 +119,14 @@ class BasinRAGConfig:
             "enable_background_l3": os.getenv("BASINRAG_ENABLE_BACKGROUND_L3"),
             "allow_remote_l3_egress": os.getenv("BASINRAG_ALLOW_REMOTE_L3_EGRESS"),
             "query_prompt": os.getenv("BASINRAG_QUERY_PROMPT"),
+            "max_concurrency": os.getenv("BASINRAG_MAX_CONCURRENCY"),
         }
         values: dict[str, Any] = {key: value for key, value in env.items() if value is not None}
         for key in (
             "chunk_size", "chunk_overlap", "chunk_size_tokens", "chunk_overlap_tokens",
             "embedding_batch_size",
             "context_window_tokens", "generation_reserve_tokens",
+            "max_concurrency",
         ):
             if key in values:
                 values[key] = int(values[key])
@@ -186,13 +201,25 @@ class BasinRAGConfig:
             raise ValueError("doc_agg_alpha must be in (0, 1]")
         if self.allow_remote_l3_egress and not self.enable_background_l3:
             raise ValueError("allow_remote_l3_egress requires enable_background_l3=True")
+        if int(self.max_concurrency) < 1:
+            raise ValueError("max_concurrency must be at least 1")
+        self.max_concurrency = int(self.max_concurrency)
 
 
 class BasinRAG:
     """Facade unica para todo o sistema BasinRAG."""
 
-    def __init__(self, config: Optional[BasinRAGConfig] = None):
+    def __init__(
+        self,
+        config: Optional[BasinRAGConfig] = None,
+        *,
+        max_concurrency: Optional[int] = None,
+    ):
         self.config = config or BasinRAGConfig.from_env()
+        if max_concurrency is not None:
+            if int(max_concurrency) < 1:
+                raise ValueError("max_concurrency must be at least 1")
+            self.config.max_concurrency = int(max_concurrency)
         self.engine = BasinTopologyEngine(storage_dir=self.config.storage_dir, open_stores=False)
         self.persistence = BasinPersistence(self.config.storage_dir)
         self._ingestor: Optional[BasinIngestor] = None
@@ -210,6 +237,7 @@ class BasinRAG:
         self._loaded = False
         self._inference_semaphore: Optional[asyncio.Semaphore] = None
         self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._semaphore_limit: Optional[int] = None
         self._snapshot_lock = threading.RLock()
 
     @property
@@ -563,6 +591,245 @@ class BasinRAG:
                 require_ingest_success=require_ingest_success,
             )
 
+    @staticmethod
+    def _has_structural_code_metadata(graph) -> bool:
+        for _, data in graph.nodes(data=True):
+            meta = data.get("metadata") or {}
+            if isinstance(meta, Mapping) and (
+                meta.get("parent_symbol") or meta.get("imports") or meta.get("calls")
+            ):
+                return True
+        return False
+
+    def _build_candidate_incrementally(
+        self,
+        candidate: BasinTopologyEngine,
+        old_engine: BasinTopologyEngine,
+        incoming: list[dict[str, Any]],
+        *,
+        replace_sources: set[str],
+        experimental_topology: bool,
+    ) -> None:
+        """Reuse untouched documents' nodes, sequential edges, basins, and FAISS index.
+
+        Only added, modified, or removed sources are re-segmented and re-partitioned,
+        avoiding O(N) graph wipes and full corpus recomputation on small updates while
+        leaving ``old_engine`` completely untouched for concurrent readers and rollback.
+        """
+        old_graph = old_engine.graph
+        incoming_ids = {str(chunk["id"]) for chunk in incoming}
+        affected_sources: set[str] = set(replace_sources)
+        for chunk in incoming:
+            affected_sources.add(str(chunk.get("source", "") or ""))
+        for nid in incoming_ids:
+            if nid in old_graph:
+                affected_sources.add(str(old_graph.nodes[nid].get("source", "") or ""))
+
+        untouched_node_ids_ordered: list[str] = []
+        untouched_node_ids: set[str] = set()
+        kept_affected_chunks: list[dict[str, Any]] = []
+        for nid, data in old_graph.nodes(data=True):
+            src = str(data.get("source", "") or "")
+            if src not in affected_sources and str(nid) not in incoming_ids:
+                untouched_node_ids_ordered.append(nid)
+                untouched_node_ids.add(nid)
+            elif src not in replace_sources and str(nid) not in incoming_ids:
+                kept_affected_chunks.append({
+                    "id": nid,
+                    "text": data.get("text", ""),
+                    "embedding": data.get("embedding"),
+                    "source": src,
+                    "chunk_index": data.get("chunk_index", 0),
+                    "l1": data.get("l1", ""),
+                    "l2": data.get("l2", ""),
+                    "l3_summary": data.get("l3_summary", ""),
+                    "metadata": data.get("metadata") or {},
+                })
+
+        preserved_l3 = self._preserved_l3(old_engine)
+        if not untouched_node_ids:
+            all_affected = kept_affected_chunks + incoming
+            if all_affected:
+                candidate.build_graph(all_affected)
+                candidate.partition_into_basins(
+                    preserve_l3=preserved_l3,
+                    experimental_topology=experimental_topology,
+                )
+            return
+
+        # 1. Preserve untouched nodes and their edges directly (no re-embedding, no re-tiling).
+        for nid in untouched_node_ids_ordered:
+            candidate.graph.add_node(nid, **dict(old_graph.nodes[nid]))
+        for u, v, edata in old_graph.edges(data=True):
+            if u in untouched_node_ids and v in untouched_node_ids:
+                if not experimental_topology and edata.get("type") == "virtual-edge":
+                    continue
+                candidate.graph.add_edge(u, v, **dict(edata))
+
+        # 2. Clone untouched TopologicalBasin entries directly without recomputing them.
+        merged_basins: dict[str, TopologicalBasin] = {}
+        merged_successor: dict[str, Optional[str]] = {}
+        merged_attractor: dict[str, str] = {}
+        covered_untouched: set[str] = set()
+
+        for bid, old_basin in (getattr(old_engine, "basins", None) or {}).items():
+            members = list(old_basin.rho_tree.nodes)
+            if members and all(m in untouched_node_ids for m in members):
+                cloned = TopologicalBasin(bid)
+                cloned.source = getattr(old_basin, "source", "")
+                cloned.cohesion = float(getattr(old_basin, "cohesion", 1.0))
+                cloned.rho_tree = old_basin.rho_tree.copy()
+                merged_basins[bid] = cloned
+                for nid in members:
+                    merged_attractor[nid] = bid
+                    merged_successor[nid] = None
+                    covered_untouched.add(nid)
+                for parent, child in old_basin.rho_tree.edges:
+                    merged_successor[child] = parent
+
+        missing_untouched = untouched_node_ids - covered_untouched
+        if missing_untouched:
+            old_succ = getattr(old_engine, "successor", None)
+            old_attr = getattr(old_engine, "attractor_of", None)
+            for nid in missing_untouched:
+                merged_successor[nid] = (
+                    old_succ.get(nid) if old_succ is not None and hasattr(old_succ, "get") else None
+                )
+                attr = (
+                    old_attr.get(nid) if old_attr is not None and hasattr(old_attr, "get") else None
+                ) or nid
+                merged_attractor[nid] = str(attr)
+                if str(attr) not in merged_basins:
+                    basin = TopologicalBasin(str(attr))
+                    basin.source = str(candidate.graph.nodes[nid].get("source", "") or "")
+                    merged_basins[str(attr)] = basin
+                hop = int(candidate.graph.nodes[nid].get("hops", 0) or 0)
+                merged_basins[str(attr)].add_node(nid, hop, dict(candidate.graph.nodes[nid]))
+
+        # 3. Insert, link, and partition ONLY affected/new sources in O(|affected|).
+        affected_chunks = kept_affected_chunks + incoming
+        if affected_chunks:
+            from .indexer.condensation import basin_l3_label
+
+            affected_indexed: dict[str, list[tuple[int, str]]] = defaultdict(list)
+            affected_emb_map: dict[str, Any] = {}
+            for chunk in affected_chunks:
+                node_id = chunk["id"]
+                candidate.graph.add_node(
+                    node_id,
+                    text=chunk.get("text", ""),
+                    embedding=chunk["embedding"],
+                    source=chunk.get("source", ""),
+                    chunk_index=int(chunk.get("chunk_index", 0)),
+                    l1=chunk.get("l1", ""),
+                    l2=chunk.get("l2", ""),
+                    l3_summary=chunk.get("l3_summary", ""),
+                    metadata=chunk.get("metadata") or {},
+                    hops=0,
+                    basin_id="",
+                )
+                src_key = chunk.get("source") or "_anon"
+                affected_indexed[src_key].append((int(chunk.get("chunk_index", 0)), node_id))
+                if "embedding" in chunk and chunk["embedding"] is not None:
+                    affected_emb_map[node_id] = chunk["embedding"]
+
+            affected_by_source: dict[str, list[str]] = {}
+            for src_key, pairs in affected_indexed.items():
+                ordered_ids = [nid for _, nid in sorted(pairs)]
+                affected_by_source[src_key] = ordered_ids
+                for i in range(len(ordered_ids) - 1):
+                    candidate.graph.add_edge(
+                        ordered_ids[i], ordered_ids[i + 1], weight=1.0, type="sequential"
+                    )
+
+            aff_succ = sequential_successor_adaptive(
+                affected_by_source,
+                affected_emb_map,
+                fallback_section_size=candidate.section_size,
+            )
+            aff_attr = detect_attractors(aff_succ)
+            aff_hops = reverse_hops(aff_succ, aff_attr)
+            aff_groups = members_by_attractor(aff_attr)
+
+            for nid in aff_succ:
+                attr = aff_attr.get(nid, nid)
+                candidate.graph.nodes[nid]["basin_id"] = attr
+                candidate.graph.nodes[nid]["hops"] = aff_hops.get(nid, 0)
+
+            for attr, members in aff_groups.items():
+                valid_members = [n for n in members if candidate.graph.has_node(n)]
+                if not valid_members:
+                    continue
+                basin = TopologicalBasin(attr)
+                srcs = {candidate.graph.nodes[n].get("source", "") for n in valid_members}
+                basin.source = next(iter(srcs)) if len(srcs) == 1 else ""
+                member_set = set(valid_members)
+                for nid in valid_members:
+                    hop = aff_hops.get(nid, 0)
+                    candidate.graph.nodes[nid]["hops"] = hop
+                    basin.add_node(nid, hop, dict(candidate.graph.nodes[nid]))
+                for child in valid_members:
+                    parent = aff_succ.get(child)
+                    if parent is not None and parent in member_set:
+                        basin.rho_tree.add_edge(parent, child)
+                basin.cohesion = candidate._cohesion(valid_members)
+                if basin.rho_tree.has_node(attr):
+                    texts = [candidate.graph.nodes[n].get("text", "") for n in valid_members[:8]]
+                    basin.rho_tree.nodes[attr]["l3_label"] = basin_l3_label(texts, basin.source)
+                    if basin.rho_tree.nodes[attr].get("l3_source") != "llm":
+                        basin.rho_tree.nodes[attr]["l3_source"] = "extractive"
+                    saved = preserved_l3.get(attr) or {}
+                    if saved.get("l3_source") == "llm":
+                        basin.rho_tree.nodes[attr]["l3_summary"] = saved.get("l3_summary", "")
+                        basin.rho_tree.nodes[attr]["l3_source"] = "llm"
+                merged_basins[attr] = basin
+
+            merged_successor.update(aff_succ)
+            merged_attractor.update(aff_attr)
+
+        if self._has_structural_code_metadata(candidate.graph):
+            candidate._link_structural_edges()
+        if experimental_topology:
+            candidate._link_semantic_neighbors()
+
+        candidate.basins = merged_basins
+        invalidate = getattr(candidate, "invalidate_caches", None)
+        if callable(invalidate):
+            invalidate()
+        if hasattr(candidate.successor, "set_many"):
+            candidate.successor.set_many(merged_successor)
+        else:
+            for k, v in merged_successor.items():
+                candidate.successor[k] = v
+        if hasattr(candidate.attractor_of, "set_many"):
+            candidate.attractor_of.set_many(merged_attractor)
+        else:
+            for k, v in merged_attractor.items():
+                candidate.attractor_of[k] = v
+
+        # 4. Pure additive update: clone existing FAISS index and append only new vectors.
+        removed_count = old_graph.number_of_nodes() - len(untouched_node_ids)
+        if removed_count == 0 and incoming:
+            old_vi = getattr(old_engine, "vector_index", None)
+            if (
+                isinstance(old_vi, VectorIndex)
+                and old_vi.index is not None
+                and old_vi.ntotal == len(untouched_node_ids)
+                and set(old_vi.node_ids) == set(map(str, untouched_node_ids))
+            ):
+                try:
+                    new_ids = [str(chunk["id"]) for chunk in incoming]
+                    new_embs = np.array(
+                        [chunk["embedding"] for chunk in incoming],
+                        dtype=np.float32,
+                    )
+                    cloned_vi = old_vi.clone_and_add(new_embs, new_ids)
+                except Exception:
+                    cloned_vi = None
+                if cloned_vi is not None:
+                    setattr(candidate, "vector_index", cloned_vi)
+                    setattr(candidate, "_vector_index_ready", True)
+
     def _build_and_publish_snapshot(
         self,
         chunks,
@@ -580,32 +847,60 @@ class BasinRAG:
             storage_dir=temp_dir,
         )
         candidate.encoder_model = self.config.encoder_model
-        incoming_count = 0
-
-        def iter_candidate_chunks():
-            nonlocal incoming_count
-            yield from self._iter_chunks_from_engine(old_engine, replace_sources)
-            for chunk in chunks:
-                incoming_count += 1
-                yield chunk
+        experimental_topology = self.config.ranking_mode == "experimental_topology"
+        can_incremental = (
+            old_engine.graph.number_of_nodes() > 0
+            and bool(getattr(old_engine, "basins", None))
+        )
 
         try:
-            candidate.build_graph(iter_candidate_chunks())
-            failed_sources = [
-                source
-                for source, status in (getattr(self.ingestor, "last_ingest_status", {}) or {}).items()
-                if status == "error"
-            ]
-            if require_ingest_success and failed_sources:
-                examples = ", ".join(sorted(failed_sources)[:3])
-                raise RuntimeError(
-                    f"Reindex abortado: falha ao processar {len(failed_sources)} fonte(s) ({examples}). "
-                    "O snapshot ativo foi preservado."
+            if can_incremental:
+                incoming = list(chunks)
+                incoming_count = len(incoming)
+                failed_sources = [
+                    source
+                    for source, status in (getattr(self.ingestor, "last_ingest_status", {}) or {}).items()
+                    if status == "error"
+                ]
+                if require_ingest_success and failed_sources:
+                    examples = ", ".join(sorted(failed_sources)[:3])
+                    raise RuntimeError(
+                        f"Reindex abortado: falha ao processar {len(failed_sources)} fonte(s) ({examples}). "
+                        "O snapshot ativo foi preservado."
+                    )
+                self._build_candidate_incrementally(
+                    candidate,
+                    old_engine,
+                    incoming,
+                    replace_sources=replace_sources,
+                    experimental_topology=experimental_topology,
                 )
-            candidate.partition_into_basins(
-                preserve_l3=self._preserved_l3(old_engine),
-                experimental_topology=self.config.ranking_mode == "experimental_topology",
-            )
+            else:
+                incoming_count = 0
+
+                def iter_candidate_chunks():
+                    nonlocal incoming_count
+                    yield from self._iter_chunks_from_engine(old_engine, replace_sources)
+                    for chunk in chunks:
+                        incoming_count += 1
+                        yield chunk
+
+                candidate.build_graph(iter_candidate_chunks())
+                failed_sources = [
+                    source
+                    for source, status in (getattr(self.ingestor, "last_ingest_status", {}) or {}).items()
+                    if status == "error"
+                ]
+                if require_ingest_success and failed_sources:
+                    examples = ", ".join(sorted(failed_sources)[:3])
+                    raise RuntimeError(
+                        f"Reindex abortado: falha ao processar {len(failed_sources)} fonte(s) ({examples}). "
+                        "O snapshot ativo foi preservado."
+                    )
+                candidate.partition_into_basins(
+                    preserve_l3=self._preserved_l3(old_engine),
+                    experimental_topology=experimental_topology,
+                )
             # build_graph resets engine runtime state, so attach the source
             # generation afterward for the publication compare-and-swap.
             candidate.build_id = getattr(old_engine, "build_id", "") or ""
@@ -850,6 +1145,8 @@ class BasinRAG:
                     for source_key, source_hash in before.items()
                     if stored_hashes.get(source_key) != source_hash
                 ]
+                if hasattr(self.ingestor, "last_ingest_status"):
+                    self.ingestor.last_ingest_status = {}
                 spool, node_count, node_sources = self._spool_nodes(
                     self._ingest_sync_files(changed_paths)
                 )
@@ -859,15 +1156,17 @@ class BasinRAG:
                         "As fontes mudaram durante sync; execute novamente para obter um snapshot consistente."
                     )
 
+                changed_keys = {self._normalized_source(source) for source in changed_paths}
                 statuses = getattr(self.ingestor, "last_ingest_status", {}) or {}
                 successful = {
                     self._normalized_source(source)
                     for source, status in statuses.items()
-                    if status == "ok"
+                    if status == "ok" and self._normalized_source(source) in changed_keys
                 }
                 successful.update(
                     self._normalized_source(self._source_file_path(source))
                     for source in node_sources
+                    if self._normalized_source(self._source_file_path(source)) in changed_keys
                 )
 
                 def in_scope(source):
@@ -882,7 +1181,6 @@ class BasinRAG:
                     key: value for key, value in stored_hashes.items()
                     if not in_scope(key)
                 }
-                changed_keys = {self._normalized_source(source) for source in changed_paths}
                 for source_key, digest in after.items():
                     if source_key not in changed_keys or source_key in successful:
                         source_file_hashes[source_key] = digest
@@ -1012,9 +1310,15 @@ class BasinRAG:
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
-        if self._inference_semaphore is None or self._semaphore_loop is not loop:
-            self._inference_semaphore = asyncio.Semaphore(2)
+        limit = max(1, int(getattr(self.config, "max_concurrency", _default_max_concurrency())))
+        if (
+            self._inference_semaphore is None
+            or self._semaphore_loop is not loop
+            or getattr(self, "_semaphore_limit", None) != limit
+        ):
+            self._inference_semaphore = asyncio.Semaphore(limit)
             self._semaphore_loop = loop
+            self._semaphore_limit = limit
         return self._inference_semaphore
 
     def query(
@@ -1209,21 +1513,40 @@ class BasinRAG:
         evidence: dict[str, list[tuple[Optional[str], str]]] = {
             "Hubs": [], "Neighbors": [], "Satellites": [],
         }
+        hub_raw_by_formatted: dict[str, str] = {}
         for index, text in enumerate(packet.hubs):
             reference = packet.node_ids[index] if index < len(packet.node_ids) else None
-            formatted = f"[ref:{reference}] {text}" if reference else text
+            raw_hub = str(text or "")
+            formatted = f"[ref:{reference}] {raw_hub}" if reference else raw_hub
             evidence["Hubs"].append((str(reference) if reference else None, formatted))
-        for index, text in enumerate(packet.neighbors):
-            node_index = len(packet.hubs) + index
-            reference = packet.node_ids[node_index] if node_index < len(packet.node_ids) else None
-            formatted = f"[ref:{reference}] {text}" if reference else text
-            evidence["Neighbors"].append((str(reference) if reference else None, formatted))
+            hub_raw_by_formatted[formatted.strip()] = raw_hub
         for sat in packet.satellites[:4]:
             evidence["Satellites"].append((None, str(sat or "")[:400].rstrip()))
 
         remaining = max(0, input_budget - base_tokens)
         section_reserve = 6  # '[Hubs]\n' overhead guard for first-item measurement
         for label in ("Hubs", "Neighbors", "Satellites"):
+            if label == "Neighbors":
+                selected_hub_texts = [
+                    hub_raw_by_formatted.get(entry, entry)
+                    for _, entry in selected["Hubs"]
+                ]
+                kept_neighbor_indices = prune_redundant_texts(
+                    packet.neighbors,
+                    baseline_texts=selected_hub_texts,
+                )
+                for index in kept_neighbor_indices:
+                    text = packet.neighbors[index]
+                    node_index = len(packet.hubs) + index
+                    reference = (
+                        packet.node_ids[node_index]
+                        if node_index < len(packet.node_ids)
+                        else None
+                    )
+                    formatted = f"[ref:{reference}] {text}" if reference else text
+                    evidence["Neighbors"].append(
+                        (str(reference) if reference else None, formatted)
+                    )
             section_started = False
             for ref_id, value in evidence[label]:
                 item = str(value or "").strip()

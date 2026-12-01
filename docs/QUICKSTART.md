@@ -28,14 +28,14 @@ config = BasinRAGConfig(
     encoder_model="BAAI/bge-base-en-v1.5",  # padrão
 )
 rag = BasinRAG(config)
-rag.ingest("./meus_documentos")  # PDF / MD / TXT
+rag.ingest("./meus_documentos")  # PDF / MD / TXT / PY (AST)
 
 docs = rag.query("Qual é o princípio central?", top_k=5)
 for d in docs:
     print(d)
 ```
 
-Chunks padrão de ingestão: **512 / overlap 128**. Ranking: [RANKING.md](RANKING.md). Avaliação: [EVAL.md](EVAL.md).
+Ingestão adaptativa padrão: **512 / overlap 128** chars para documentos curtos ($\le 4000$ chars), folhas sentence-window **256 / 32** para documentos longos, e segmentação **AST por símbolos** para arquivos `.py`. Ranking: [RANKING.md](RANKING.md). Avaliação: [EVAL.md](EVAL.md).
 
 ### CLI
 

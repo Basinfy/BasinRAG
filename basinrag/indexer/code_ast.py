@@ -288,16 +288,38 @@ def _short_symbol_name(symbol: str) -> str:
     return tail
 
 
+def _path_suffix_keys(norm_source: str) -> List[str]:
+    """Return trailing slash-separated suffixes of a normalized path (up to 4 segments)."""
+    clean = norm_source.lstrip("/")
+    if not clean:
+        return []
+    parts = [p for p in clean.split("/") if p]
+    max_depth = min(4, len(parts))
+    return ["/".join(parts[len(parts) - depth :]) for depth in range(1, max_depth + 1)]
+
+
+def _common_dir_depth(path_a: str, path_b: str) -> int:
+    parts_a = [p for p in path_a.replace("\\", "/").split("/")[:-1] if p]
+    parts_b = [p for p in path_b.replace("\\", "/").split("/")[:-1] if p]
+    depth = 0
+    for a, b in zip(parts_a, parts_b):
+        if a != b:
+            break
+        depth += 1
+    return depth
+
+
 def resolve_structural_links(
     nodes: List[Dict[str, Any]],
 ) -> List[Tuple[str, str, str]]:
     """Build (parent_id, child_id, edge_type) from symbol metadata.
 
     Edge types: ``contains`` (parent_symbol → child), ``import`` (module →
-    imported module preamble when present), ``calls`` (caller → callee def).
+    imported module preamble/entry when present), ``calls`` (caller → callee def).
     """
     by_symbol: Dict[str, str] = {}
     by_module_prefix: Dict[str, str] = {}
+    source_entry_node: Dict[str, Tuple[bool, str]] = {}
     by_short_name: Dict[str, List[Tuple[str, str, str]]] = {}
     module_imports_by_source: Dict[str, set[str]] = {}
 
@@ -310,6 +332,10 @@ def resolve_structural_links(
         kind = str(meta.get("kind") or "")
         source = str(node.get("source") or meta.get("file_path") or "").replace("\\", "/")
         mod_key = source.rsplit(".", 1)[0].replace("/", ".") if source else ""
+        if source and source.lower().endswith(".py"):
+            existing = source_entry_node.get(source)
+            if existing is None or (kind == "module" and not existing[0]):
+                source_entry_node[source] = (kind == "module", nid)
         if kind == "module" and source:
             by_module_prefix[mod_key] = nid
             by_module_prefix[source] = nid
@@ -321,7 +347,47 @@ def resolve_structural_links(
             if short:
                 by_short_name.setdefault(short, []).append((nid, source, mod_key))
 
+    by_path_suffix: Dict[str, List[Tuple[str, str]]] = {}
+    for src, (_is_mod, entry_nid) in source_entry_node.items():
+        mod_key = src.rsplit(".", 1)[0].replace("/", ".")
+        by_module_prefix.setdefault(mod_key, entry_nid)
+        by_module_prefix.setdefault(src, entry_nid)
+        for suffix in _path_suffix_keys(src):
+            by_path_suffix.setdefault(suffix, []).append((entry_nid, src))
+
+    def _resolve_import_target(target: str, importer_source: str, child_id: str) -> str:
+        key = str(target).strip()
+        if not key:
+            return ""
+        rel_py = key.replace(".", "/") + ".py"
+        rel_init = key.replace(".", "/") + "/__init__.py"
+        exact = (
+            by_module_prefix.get(key)
+            or by_module_prefix.get(rel_py)
+            or by_module_prefix.get(rel_init)
+        )
+        if exact and exact != child_id:
+            return exact
+
+        candidates: List[Tuple[str, str]] = []
+        for suffix_key in (rel_py, rel_init):
+            for cand_nid, cand_src in by_path_suffix.get(suffix_key, ()):
+                if cand_nid != child_id and cand_src != importer_source:
+                    candidates.append((cand_nid, cand_src))
+        if not candidates:
+            return ""
+        if len(candidates) == 1:
+            return candidates[0][0]
+        scored = [
+            (_common_dir_depth(importer_source, cand_src), cand_nid)
+            for cand_nid, cand_src in candidates
+        ]
+        max_depth = max(depth for depth, _ in scored)
+        best = [nid for depth, nid in scored if depth == max_depth]
+        return best[0] if len(best) == 1 and max_depth > 0 else ""
+
     edges: List[Tuple[str, str, str]] = []
+    seen_imports: set[Tuple[str, str]] = set()
     seen_calls: set[Tuple[str, str]] = set()
     for node in nodes:
         child = str(node["id"])
@@ -331,11 +397,12 @@ def resolve_structural_links(
         if parent_sym and parent_sym in by_symbol:
             edges.append((by_symbol[parent_sym], child, "contains"))
         for target in meta.get("imports") or []:
-            # Map "pkg.mod" → file path keys when possible
-            key = str(target)
-            parent = by_module_prefix.get(key) or by_module_prefix.get(key.replace(".", "/") + ".py")
+            parent = _resolve_import_target(str(target), source, child)
             if parent and parent != child:
-                edges.append((parent, child, "import"))
+                imp_pair = (parent, child)
+                if imp_pair not in seen_imports:
+                    seen_imports.add(imp_pair)
+                    edges.append((parent, child, "import"))
 
         caller_imports = module_imports_by_source.get(source, set())
         for callee in meta.get("calls") or []:
@@ -348,7 +415,16 @@ def resolve_structural_links(
                 if t_nid != child
                 and (
                     (source and t_src == source)
-                    or (t_mod and any(imp == t_mod or t_mod.startswith(imp + ".") or imp.startswith(t_mod + ".") for imp in caller_imports))
+                    or (
+                        t_mod
+                        and any(
+                            imp == t_mod
+                            or t_mod.startswith(imp + ".")
+                            or t_mod.endswith("." + imp)
+                            or imp.startswith(t_mod + ".")
+                            for imp in caller_imports
+                        )
+                    )
                 )
             ]
             chosen = preferred[:3] if preferred else ([t_nid for t_nid, _, _ in targets if t_nid != child] if len(targets) <= 3 else [])

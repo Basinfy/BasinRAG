@@ -1,6 +1,6 @@
 # Referência da API do BasinRAG
 
-BasinRAG combina BM25 e FAISS por RRF no modo padrão `hybrid_rrf`. Em índices flat (1 nó por documento) α=0.15 e pool `max(50, top_k×5)`; o BM25 só vota no RRF dentro do pool denso. Em índices fatiados α=0.40, pool `max(200, top_k×10)`, folhas sentence-window (~1–2 sentenças), first-stage por paper, expansão léxica RM3 sem LLM, união BM25@10 no membership e até 2 papers só-BM25 inseridos na 3ª posição. O cross-encoder é opt-in (`use_rerank` / `BASINRAG_USE_RERANK`); se ligado, só reordena esse pool em índices fatiados. Índices flat (SciFact) ignoram o rerank. As bacias particionam o índice e o briefing padrão hidrata irmãos da árvore ρ depois das sementes RRF; hop/DRF não reordenam as sementes. `experimental_topology` ativa a ordenação topológica experimental.
+BasinRAG combina BM25 CSR e FAISS persistido por RRF no modo padrão `hybrid_rrf`. Em índices flat (1 nó por documento) α=0.15 e pool `max(50, top_k×5)`; o BM25 só vota no RRF dentro do pool denso. Em índices fatiados α=0.40, pool `max(200, top_k×10)`, folhas sentence-window (~1–2 sentenças; ou símbolos AST para `.py`), first-stage por paper, expansão léxica TF\*IDF por pseudo-relevância sem LLM (não RM3 probabilístico), união BM25@10 no membership e até 2 papers só-BM25 inseridos na 3ª posição. O cross-encoder é opt-in (`use_rerank` / `BASINRAG_USE_RERANK`); se ligado, só reordena esse pool em índices fatiados. Índices flat (SciFact) ignoram o rerank. As bacias particionam o índice (arquivo único compacto `basins/basins.json`) e o briefing padrão hidrata irmãos da árvore ρ depois das sementes RRF (com `SubmodularBudgetPacker` e `prune_redundant_texts()`); hop/DRF não reordenam as sementes. `experimental_topology` e `hybrid_topo_rrf` são modos opt-in.
 
 ## SDK Python
 
@@ -8,7 +8,7 @@ BasinRAG combina BM25 e FAISS por RRF no modo padrão `hybrid_rrf`. Em índices 
 
 - **`BasinRAG(config=None)`** — cria a fachada. Sem uma configuração explícita, resolve opções do processo, `.env` e padrões.
 - **`BasinRAG.create(**kwargs)`** — aplica as mesmas regras de configuração, cria a instância e tenta carregar o índice existente.
-- **`ingest(path)`** — incorpora arquivos novos ou atualizados por ID. Não remove fontes ausentes; use `sync` para sincronizar uma raiz.
+- **`ingest(path)`** — incorpora arquivos novos (`.txt`, `.md`/`.markdown`, `.pdf` e `.py` via AST) de forma incremental, preservando nós/embeddings de fontes inalteradas. Não remove fontes ausentes; use `sync` para sincronizar uma raiz.
 - **`sync(path)`** — sincroniza um arquivo ou diretório: substitui os chunks das fontes alteradas e remove, dentro do escopo sincronizado, fontes suportadas que desapareceram. Retorna a quantidade de chunks ingeridos na operação.
 - **`reindex(path)`** — constrói um índice novo apenas com o conteúdo de `path`; retorna a quantidade de chunks ingeridos.
 - **`query(question, search_type=None, top_k=None, *, filters=None)`** — retorna `langchain_core.documents.Document`. Os overrides valem somente para aquela chamada; `filters` aceita mapeamento opcional (`doc_id`, `source`, `file_path`, `kind`) com semântica AND entre chaves antes do BM25/FAISS.
@@ -42,8 +42,9 @@ BasinRAG combina BM25 e FAISS por RRF no modo padrão `hybrid_rrf`. Em índices 
 | `enable_background_l3` | `bool` | `False` | Habilita sumarização em background. |
 | `allow_remote_l3_egress` | `bool` | `False` | Opt-in adicional para enviar trechos a um LLM remoto para sumarização. |
 | `min_confidence` | `float` | `0.15` | Limiar heurístico de abstenção; não é confiança calibrada. |
+| `max_concurrency` | `int` | `max(2, min(8, cpu_count))` | Limite configurável do semáforo assíncrono em query/chat (`>= 1`). |
 
-As opções legadas `chunk_size` e `chunk_overlap` mantêm a unidade de caracteres da API 1.0.x. A ingestão padrão é adaptativa (`chunking_mode=adaptive`, `chunk_policy_version=2`): documentos curtos usam 512/128; documentos longos (acima de 4000 caracteres) usam folhas sentence-window 256/32, iguais ao gate QASPER. Depois dessa divisão, trechos que excedem a capacidade do encoder são subdivididos pelo tokenizer com margem para tokens especiais. Os novos campos de tokens são opcionais e aditivos; não alteram chunks já persistidos. O manifesto registra metadados do encoder e da política de chunking. Se o modelo/tokenizer persistido não for compatível com a configuração atual, reindexe explicitamente.
+As opções legadas `chunk_size` e `chunk_overlap` mantêm a unidade de caracteres da API 1.0.x. A ingestão padrão é adaptativa (`chunking_mode=adaptive`, `chunk_policy_version=2`): documentos curtos usam 512/128; documentos longos (acima de 4000 caracteres) usam folhas sentence-window 256/32, iguais ao gate QASPER; arquivos `.py` são ingeridos nativamente via AST (`extract_python_symbols()`, preservando `@decorator`, `symbol`, `kind`, `calls` e `imports`, com fallback textual em `SyntaxError`). Depois dessa divisão, trechos que excedem a capacidade do encoder são subdivididos pelo tokenizer com margem para tokens especiais. Os novos campos de tokens são opcionais e aditivos; não alteram chunks já persistidos. O manifesto registra metadados do encoder e da política de chunking. Se o modelo/tokenizer persistido não for compatível com a configuração atual, reindexe explicitamente.
 
 ### Variáveis de ambiente
 
@@ -58,6 +59,7 @@ Ordem de precedência: **argumentos explícitos > variáveis do processo > `.env
 | `BASINRAG_EXPAND_GRAPH`, `BASINRAG_TOPO_CHANNEL_BETA` | Expand isolado; peso β do canal topológico. |
 | `BASINRAG_DOC_AGG_ALPHA`, `BASINRAG_USE_DIFF_PRF` | Agregação multi-chunk (`0.50`, `1.0` legado); DIFF dense PRF (opt-in). |
 | `BASINRAG_USE_RERANK`, `BASINRAG_MIN_CONFIDENCE` | Reranking e limiar de abstenção. |
+| `BASINRAG_MAX_CONCURRENCY` | Limite de concorrência assíncrona de query/chat (`>= 1`, padrão `max(2, min(8, cpu_count))`). |
 | `BASINRAG_CHUNK_SIZE`, `BASINRAG_CHUNK_OVERLAP` | Opções legadas de chunk em caracteres. |
 | `BASINRAG_CHUNK_SIZE_TOKENS`, `BASINRAG_CHUNK_OVERLAP_TOKENS` | Opções aditivas em tokens. |
 | `BASINRAG_EMBEDDING_BATCH_SIZE`, `BASINRAG_QUERY_PROMPT` | Lote de embedding e prefixo da consulta. |

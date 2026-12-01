@@ -76,9 +76,10 @@ def test_python_directory_incremental_ingest_sync_and_cold_reload(tmp_path: Path
         encoding="utf-8",
     )
     service_py.write_text(
+        "import helpers\n\n"
         "class SearchService:\n"
         "    def run(self, raw: str) -> str:\n"
-        "        return normalize_token(raw)\n",
+        "        return helpers.normalize_token(raw)\n",
         encoding="utf-8",
     )
 
@@ -99,7 +100,7 @@ def test_python_directory_incremental_ingest_sync_and_cold_reload(tmp_path: Path
 
     # 1. Directory ingest must discover .py files natively and build AST + structural edges.
     count_initial = rag.ingest(str(repo))
-    assert count_initial >= 3
+    assert count_initial >= 4
     symbols = {
         (data.get("metadata") or {}).get("symbol", "")
         for _, data in rag.engine.graph.nodes(data=True)
@@ -115,11 +116,12 @@ def test_python_directory_incremental_ingest_sync_and_cold_reload(tmp_path: Path
     edge_flags = {
         k
         for _, _, edata in rag.engine.graph.edges(data=True)
-        for k in ("contains", "calls")
+        for k in ("contains", "calls", "import")
         if edata.get(k) or edata.get("type") == k
     }
     assert "contains" in edge_flags
     assert "calls" in edge_flags or "calls" in edge_types
+    assert "import" in edge_flags or "import" in edge_types
 
     # 2. Additive ingest of a new .py file must NOT re-encode untouched helpers.py/service.py.
     encoder.encoded_batches.clear()
